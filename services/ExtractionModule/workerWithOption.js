@@ -441,6 +441,13 @@ async function createTransactionLog(
     localMetrics.time_getEvents = parseFloat(
       (performance.now() - t5).toFixed(3),
     );
+    // I BigInt restituiti da web3 non passano da process.send (JSON) e in MongoDB
+    // verrebbero troncati a 64 bit: li converto in stringa prima di salvare
+    transactionLog = JSON.parse(
+      JSON.stringify(transactionLog, (key, value) =>
+        typeof value === "bigint" ? value.toString() : value,
+      ),
+    );
     if (addressRange && addressRange.length > 1) {
       let collectionName = "";
       for (let i = 0; i < addressRange.length; i++) {
