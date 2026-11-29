@@ -621,7 +621,7 @@ async function debugInternalTransaction(transactionHash, web3Endpoint, metrics) 
         });
         addMetric(metrics, "time_debugInternalCallTracer", Date.now() - timeBeforeCallTracer);
         
-        return response.data.result.calls;
+        return response.data.result.calls || [];
     } catch (err) {
         console.error("debugInternalTransaction error:", err.message);
         throw err;
