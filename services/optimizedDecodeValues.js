@@ -219,13 +219,21 @@ function readComplexData(variable, shaTraces, functionStorage,shatracesProcessed
     }
 }
 function extractComplexKey(variable, shaTraces, functionStorage,shatracesProcessed,arrayShaTrace){
-    for(let i=0;i<arrayShaTrace.length;i++){
-        if(arrayShaTrace[i].hexStorageIndex===variable.contentSlot){
-            let concatKey="0x"+arrayShaTrace[i].hexKey+arrayShaTrace[i].hexStorageIndex;
-            let slotKey=web3.utils.keccak256(concatKey).slice(2);
-            variable.contentSlot=slotKey;
-            i=0;
+    // Il primo livello del mapping va risolto con la shatrace corrente: se più chiavi dello stesso
+    // mapping vengono scritte (es. _balances[from] e _balances[to]) cercare la prima shatrace con
+    // lo stesso slot restituirebbe sempre la stessa chiave. I livelli successivi (mapping annidati)
+    // si risolvono cercando la shatrace il cui hexStorageIndex è lo slot appena calcolato.
+    const used = new Set();
+    let current = (shaTraces && shaTraces.hexStorageIndex === variable.contentSlot) ? shaTraces : undefined;
+    while (true) {
+        if (!current) {
+            current = arrayShaTrace.find(t => !used.has(t) && t.hexStorageIndex === variable.contentSlot);
         }
+        if (!current) break;
+        used.add(current);
+        let concatKey="0x"+current.hexKey+current.hexStorageIndex;
+        variable.contentSlot=web3.utils.keccak256(concatKey).slice(2);
+        current = undefined;
     }
     if(functionStorage[variable.contentSlot]){
         variable.value=functionStorage[variable.contentSlot];

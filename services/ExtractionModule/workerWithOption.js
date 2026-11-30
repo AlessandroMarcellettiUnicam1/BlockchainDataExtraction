@@ -56,6 +56,13 @@ function ensureHexPrefix(value) {
     return stringValue.startsWith("0x") ? stringValue : "0x" + stringValue;
 }
 
+// Alcuni nodi (es. Alchemy/Erigon) restituiscono le parole di memoria con prefisso "0x":
+// vanno normalizzate come lo stack, altrimenti il keccak(chiave . slot) calcolato in
+// optimizedDecodeValues non coincide con lo slot scritto dall'SSTORE.
+function memoryWord(memory, index) {
+    const word = memory?.[index];
+    return word === undefined ? undefined : stripHexPrefix(word);
+}
 function joinMemoryWords(memory) {
     return Array.isArray(memory) ? memory.map(stripHexPrefix).join("") : "";
 }
@@ -701,8 +708,8 @@ async function getTraceStorage(traceDebugged, networkData, functionName, transac
                     const memoryLocation = trace.stack[stackLength - 1];
                     let numberLocation = web3.utils.hexToNumber(ensureHexPrefix(memoryLocation)) / 32;
                     let storageIndexLocation = numberLocation + 1;
-                    const hexKey = trace.memory[numberLocation];
-                    const hexStorageIndex = trace.memory[storageIndexLocation];
+                    const hexKey = memoryWord(trace.memory, numberLocation);
+                    const hexStorageIndex = memoryWord(trace.memory, storageIndexLocation);
                     trackBuffer[index] = { hexKey, hexStorageIndex };
                 } else if (trace.op === "STOP" && trace.depth == 1) {
                     Object.assign(functionStorage, normalizeStorageEntries(trace.storage));
@@ -979,8 +986,8 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
             let numberLocation = web3.utils.hexToNumber(ensureHexPrefix(memoryLocation)) / 32;
             let storageIndexLocation = numberLocation + 1;
            if(trace.memory){
-                const hexKey = trace.memory[numberLocation];
-                const hexStorageIndex = trace?.memory[storageIndexLocation];
+                const hexKey = memoryWord(trace.memory, numberLocation);
+                const hexStorageIndex = memoryWord(trace.memory, storageIndexLocation);
             
                 mapForStorage[currentIndex].trackBuffer.push({ hexKey, hexStorageIndex });
            }
