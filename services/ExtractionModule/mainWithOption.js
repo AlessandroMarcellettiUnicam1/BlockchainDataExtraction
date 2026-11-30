@@ -5,6 +5,7 @@ const axios = require("axios");
 let contractAbi = {};
 const { getCompiledData, getContractCodeEtherscan } = require ('../contractUtils/utils')
 const hre = require("hardhat");
+const traceDebug = require("../debugUtils/traceDebug");
 
 const {searchTransaction,searchAbi}= require("../../query/query")
 const { saveExtractionLog} = require("../../databaseStore");
@@ -446,7 +447,8 @@ async function getStorageData(contractTransactions, mainContract, contractTree, 
                     transactionHash: tx.hash.toLowerCase(),
                     contractAddress: contractAddress.toLowerCase()
                 };
-                const response = await searchTransaction(query, networkData.networkName);
+                // in debug la transazione va riestratta anche se è già nel database
+                const response = traceDebug.enabled ? null : await searchTransaction(query, networkData.networkName);
                 if (response) {
                     console.log(`Transaction already processed: ${tx.hash}`);
                     if (returnInMemory) {

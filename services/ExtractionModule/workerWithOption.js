@@ -11,6 +11,7 @@ const axios = require("axios");
 const { decodeInternalTransaction,newDecodedInternalTransaction } = require('../decodeInternalTransaction');
 const { optimizedDecodeValues } = require('../optimizedDecodeValues');
 const { saveTransaction } = require("../../databaseStore");
+const traceDebug = require("../debugUtils/traceDebug");
 const {searchAbi} = require("../../query/query")
 const {saveAbi}=require("../../databaseStore")
 const {decodeTransactionInputs,getEvents,iterateInternalForEvent,decodeInputs,getEventFromErigon,getEventsFromInternal,getEventFromHardHat} = require('../decodingUtils/utils')
@@ -76,6 +77,7 @@ async function processTransaction(tx, mainContract, contractTree, contractAddres
     decodeInput(tx, contractTree)
     try{
         console.log(`Processing transaction: ${tx.hash}`);
+        traceDebug.start(tx.hash);
         let transactionLog=await createTransactionLog(tx, mainContract, contractTree, smartContract,extractionType,contractAddress,option,networkData,addressRange);
         
         return transactionLog;
@@ -313,6 +315,7 @@ async function createTransactionLog(
           //storageVal.internalTxs=await newDecodedInternalTransaction(transactionLog.transactionHash, smartContract, networkData, web3);
         } catch (err) {
           console.log(err);
+          traceDebug.append("errors.jsonl", { step: "parsing trace (Erigon)", error: err });
         }
       } else {
         const t3 = performance.now();
@@ -448,6 +451,7 @@ async function createTransactionLog(
         typeof value === "bigint" ? value.toString() : value,
       ),
     );
+    traceDebug.save("transaction_log.json", transactionLog);
     if (addressRange && addressRange.length > 1) {
       let collectionName = "";
       for (let i = 0; i < addressRange.length; i++) {
@@ -898,6 +902,16 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
     // Parse the stream directly - no file I/O!
     const parser = JSONStream.parse("result.structLogs.*");
     httpStream.pipe(parser);
+    const rawTraceSaved = traceDebug.saveStream("rpc_response.json", httpStream);
+    const traceSummary = { structLogs: 0, withStack: 0, withMemory: 0, withStorage: 0, opCounts: {} };
+    traceDebug.save("context.json", {
+        transactionHash, blockNumber, functionName, mainContract,
+        option: extractionOption,
+        httpStatus: httpStream.statusCode,
+        hasContractTree: !!contractTree,
+        storageLayoutFlag: contractTree?.storageLayoutFlag
+    });
+    traceDebug.save("contract_tree.json", contractTree?.fullContractTree ?? null);
     
     let previousTrace = null;
     // Helper function to get or create index for a depth
@@ -915,6 +929,13 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
     const timeParseStreamStart = Date.now();
     await new Promise((resolve, reject) => {
         parser.on("data", (trace) => {
+            if (traceDebug.enabled) {
+                traceSummary.structLogs++;
+                if (trace.stack?.length) traceSummary.withStack++;
+                if (trace.memory?.length) traceSummary.withMemory++;
+                if (trace.storage && Object.keys(trace.storage).length) traceSummary.withStorage++;
+                traceSummary.opCounts[trace.op] = (traceSummary.opCounts[trace.op] || 0) + 1;
+            }
             // Normalize stack first
             if (trace.stack && trace.stack.length > 0) {
                 let tempArray = [];
@@ -945,6 +966,8 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
         });
     });
     timePerformance.time_parseTraceStreamErigon += Date.now() - timeParseStreamStart;
+    await rawTraceSaved;
+    traceDebug.save("trace_summary.json", traceSummary);
 
     function processTrace(trace, nextTrace) {
         const currentIndex = getOrCreateIndexForDepth(trace.depth);
@@ -1079,6 +1102,8 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
         let sstoreObject = { sstoreOptimization, sstoreBuffer };
         finalShaTraces = regroupShatrace(finalShaTraces);
         timePerformance.time_processTraceErigon += Date.now() - timeProcessTraceStart;
+        // salvato prima della decodifica, che può modificare questi oggetti
+        traceDebug.save("storage_map.json", { mapForStorage, finalShaTraces, sstoreObject, internalCalls });
         let internalStorage = [];
         //dal mapping della struttura alla key 1 è associata la chiamata pubblica quindi la posso passare direttamente "hardcoded"
         //TODO: Time decodeStorage public
@@ -1090,6 +1115,7 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
                 : [];
             timePerformance.time_optimizedDecodeValuesErigon += Date.now() - timeBeforeOptimizedDecode;
         }
+        traceDebug.save("decoded_public_storage.json", internalStorage);
         const timeEndDecodePublicStorage=Date.now();
         timePerformance.time_decodeStorage_public=timeEndDecodePublicStorage-timeDecodePublicStorage;
         let internalTxs = [];
@@ -1109,10 +1135,15 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
              const timeBeforeAssignStorage = Date.now();
              assignStorageToTheInternal(internalTxs,mapForStorage);
              timePerformance.time_assignStorageToTheInternalErigon += Date.now() - timeBeforeAssignStorage;
-            }catch(err){console.log("error in assignStorageToTheInternal")}
+            }catch(err){
+                console.log("error in assignStorageToTheInternal")
+                traceDebug.append("errors.jsonl", { step: "assignStorageToTheInternal", error: err });
+            }
+            traceDebug.save("internal_txs_before_decode.json", internalTxs);
            
             await decodeInteralTxsStorage(internalTxs,web3);
         }
+        traceDebug.save("internal_txs_final.json", internalTxs);
 
         let result = {
             decodedValues: internalStorage,
@@ -1123,6 +1154,7 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
         
     } catch (err) {
         console.log("errore ", err);
+        traceDebug.append("errors.jsonl", { step: "getTraceStorageFromErigon", error: err });
         throw err;
         
     } finally {
@@ -1519,7 +1551,18 @@ async function decodeInteralTxsStorage(internalTxs,web3){
                 : [];
         }catch(err){
             console.log("error in decoding stoarge internal ")
+            traceDebug.append("errors.jsonl", { step: "decodeInteralTxsStorage", to: txs.to, activity: txs.activity, error: err });
         }
+        traceDebug.append("internal_storage_summary.jsonl", {
+            to: txs.to,
+            activity: txs.activity,
+            contractCalledName: txs.contractCalledName,
+            hasContractTree: !!contractTree,
+            storageLayoutFlag: contractTree?.storageLayoutFlag,
+            shaTraces: txs.finalShaTraces?.length ?? 0,
+            storageKeys: Object.keys(txs.functionStorage || {}).length,
+            decodedVariables: storageState?.length ?? 0
+        });
        
         txs.storageState=storageState;
         delete txs['finalShaTraces'];
