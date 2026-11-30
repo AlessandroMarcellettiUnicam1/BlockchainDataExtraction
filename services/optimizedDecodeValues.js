@@ -406,7 +406,7 @@ function readArrayComplexDyn(variable,shaTraces,functionStorage,shatracesProcess
             return readStructFromDynamicArary(variable,shaTraces,functionStorage,shatracesProcessed,arrayShaTrace)
             // variable.slot=web3.utils.hexToNumber(ensureHexPrefix(keyslot));
         }else{
-            let keySlotToNumber=web3.utils.hexToNumber(keyslot);
+            let keySlotToNumber=web3.utils.hexToNumber(ensureHexPrefix(keyslot));
             let keyResult=web3.utils.numberToHex(keySlotToNumber+BigInt(shaTraces.indexSum)).slice(2);
             shatracesProcessed.add(keyResult)
             variable.contentSlot=keyResult

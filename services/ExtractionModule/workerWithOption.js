@@ -1508,7 +1508,7 @@ function createShatrace(singleObject, sstoreBuffer, web3) {
             let test = i;
 
             while (flag === false) {
-                if (!(web3.utils.hexToNumber(singleObject.trackBuffer[test].hexStorageIndex) < 300)) {
+                if (!(web3.utils.hexToNumber(ensureHexPrefix(singleObject.trackBuffer[test].hexStorageIndex)) < 300)) {
                     if (test > 0) {
                         test--;
                     } else {
