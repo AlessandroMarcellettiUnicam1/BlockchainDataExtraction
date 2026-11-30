@@ -45,6 +45,15 @@ const timePerformance={
     number_internalTxs:0
 }
 
+// Esito dell'estrazione, inviato al processo principale per il report finale.
+// Ogni worker elabora una sola transazione.
+const extractionOutcome = {
+    saved: false,
+    saveError: null,
+    collection: null,
+    warnings: []
+};
+
 function stripHexPrefix(value) {
     if (value === undefined || value === null) return "";
     const stringValue = String(value);
@@ -322,6 +331,7 @@ async function createTransactionLog(
           //storageVal.internalTxs=await newDecodedInternalTransaction(transactionLog.transactionHash, smartContract, networkData, web3);
         } catch (err) {
           console.log(err);
+          extractionOutcome.warnings.push(`parsing trace: ${err.message}`);
           traceDebug.append("errors.jsonl", { step: "parsing trace (Erigon)", error: err });
         }
       } else {
@@ -365,6 +375,7 @@ async function createTransactionLog(
           );
         } catch (err) {
           console.log(err);
+          extractionOutcome.warnings.push(`parsing trace: ${err.message}`);
         }
       }
       transactionLog.storageState = storageVal ? storageVal.decodedValues : [];
@@ -459,17 +470,20 @@ async function createTransactionLog(
       ),
     );
     traceDebug.save("transaction_log.json", transactionLog);
+    let collectionName = "";
     if (addressRange && addressRange.length > 1) {
-      let collectionName = "";
       for (let i = 0; i < addressRange.length; i++) {
         collectionName += addressRange[i].substring(0, 5).toLowerCase();
       }
-      await saveTransaction(transactionLog, collectionName);
     } else if (addressRange && addressRange.length == 1) {
-      await saveTransaction(transactionLog, addressRange[0].toLowerCase());
+      collectionName = addressRange[0].toLowerCase();
     } else {
-      await saveTransaction(transactionLog, tx.to != "" ? tx.to : tx.from);
+      collectionName = tx.to != "" ? tx.to : tx.from;
     }
+    const saveResult = await saveTransaction(transactionLog, collectionName);
+    extractionOutcome.collection = collectionName;
+    extractionOutcome.saved = saveResult.saved;
+    extractionOutcome.saveError = saveResult.error ?? null;
 
     console.log(`[DEBUG-7] Ritorno del transaction log`);
     return { log: transactionLog, metrics: localMetrics };
@@ -1144,6 +1158,7 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
              timePerformance.time_assignStorageToTheInternalErigon += Date.now() - timeBeforeAssignStorage;
             }catch(err){
                 console.log("error in assignStorageToTheInternal")
+                extractionOutcome.warnings.push(`assegnazione storage alle internal: ${err.message}`);
                 traceDebug.append("errors.jsonl", { step: "assignStorageToTheInternal", error: err });
             }
             traceDebug.save("internal_txs_before_decode.json", internalTxs);
@@ -1558,6 +1573,7 @@ async function decodeInteralTxsStorage(internalTxs,web3){
                 : [];
         }catch(err){
             console.log("error in decoding stoarge internal ")
+            extractionOutcome.warnings.push(`decodifica storage internal ${txs.to}: ${err.message}`);
             traceDebug.append("errors.jsonl", { step: "decodeInteralTxsStorage", to: txs.to, activity: txs.activity, error: err });
         }
         traceDebug.append("internal_storage_summary.jsonl", {
@@ -1621,7 +1637,8 @@ process.on("message", async (data) => {
         process.send({
             status: "done",
             data: returnInMemory ? extractedLog : null, 
-            metrics: timePerformance
+            metrics: timePerformance,
+            report: extractionOutcome
         });
         // Exit successfully
         process.exit(0);

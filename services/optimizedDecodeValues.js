@@ -586,7 +586,11 @@ function decodePrimitive(variable,functionStorage){
 
         if(variable.value){
         let value = variable.value;
-        if (type.includes("uint")) {
+        if (type.includes("uint256")) {
+            // uint256 salvato come stringa decimale estesa: Number() perderebbe
+            // precisione e produrrebbe notazione esponenziale (es. 5e+25)
+            return BigInt(ensureHexPrefix(value)).toString();
+        } else if (type.includes("uint")) {
             return Number(web3.utils.hexToNumber(ensureHexPrefix(value)));
         } else if (type.includes("bool")) {
             return web3.eth.abi.decodeParameter("bool", ensureHexPrefix(value));
@@ -731,7 +735,7 @@ function decodeUintArray(variable,functionStorage){
         if(variable.value==undefined){
             return variable;
         }
-        variable.decodedValue=web3.utils.hexToNumber(ensureHexPrefix(variable.value));
+        variable.decodedValue=BigInt(ensureHexPrefix(variable.value)).toString();
         return variable
     }else{
         let typeSize=parseInt(variable.type.split(")")[0].split("uint")[1]);
@@ -862,15 +866,13 @@ function getStructMembersByVariable(variable, mainContractCompiled) {
 
 function getMainContractCompiled(mainContract) {
     const testContract = JSON.parse(contractCompiled);
-    for (const contract in testContract.contracts) {
-        const firstKey = Object.keys(testContract.contracts[contract])[0];
-        if (firstKey === mainContract) {
-            return testContract.contracts[contract][firstKey];
-        }
+    // il contratto può non essere il primo del file, e il file può avere un nome qualsiasi
+    // (es. "contracts/real_latest.sol" e non "contract0")
+    for (const file in testContract.contracts) {
+        const found = testContract.contracts[file][mainContract];
+        if (found) return found;
     }
-    let entries=Object.entries(testContract.contracts["contract0"]);
-    const found = entries.find(([key]) => key === mainContract);
-    return found ? found[1] : null;
+    return null;
 }
 
 function newReadVarFormOffset(variables, functionStorage) {
