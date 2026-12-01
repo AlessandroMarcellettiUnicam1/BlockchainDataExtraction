@@ -54,6 +54,8 @@ const extractionOutcome = {
     warnings: []
 };
 
+const CALL_OPCODES = new Set(["CALL", "CALLCODE", "DELEGATECALL", "STATICCALL", "CREATE", "CREATE2"]);
+
 function stripHexPrefix(value) {
     if (value === undefined || value === null) return "";
     const stringValue = String(value);
@@ -812,7 +814,7 @@ async function getTraceStorage(traceDebugged, networkData, functionName, transac
                     //con l'indice 0
                     // console.log("---sono nel while cercando cose---")
                     //if the storage key is not a standard number then check for the previous one
-                    if (!(web3.utils.hexToNumber(ensureHexPrefix(trackBuffer[test].hexStorageIndex)) < 300)) {
+                    if (!trackBuffer[test].hexStorageIndex || !(web3.utils.hexToNumber(ensureHexPrefix(trackBuffer[test].hexStorageIndex)) < 300)) {
                         if(test > 0){
                             test--;
                         }else{
@@ -906,12 +908,14 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
 
     let functionStorage = {};
     /**
-     * The index of the functionStorageArray is the index associated with the transaction/internalTransaction
-     * THe index are controlled by the index in the indexMap
+     * Un elemento per ogni frame di esecuzione della trace: "1" è la chiamata pubblica,
+     * i successivi sono le internal che eseguono codice, in ordine di ingresso.
      */
     let mapForStorage = {};
-    let depthToIndexMap = new Map(); // Map depth -> current active index for that depth
+    let frameByDepth = new Map(); // depth -> indice del frame attualmente in esecuzione
     let nextIndex = 1; // Start from 1
+    // tutte le chiamate viste nella trace, con frame chiamante e frame aperto (null se non esegue codice)
+    let callRecords = [];
     // index removed: KECCAK256 entries now pushed per-depth via mapForStorage
     let trackBuffer = [];
     let bufferPC = -10;
@@ -935,17 +939,14 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
     traceDebug.save("contract_tree.json", contractTree?.fullContractTree ?? null);
     
     let previousTrace = null;
-    // Helper function to get or create index for a depth
-    function getOrCreateIndexForDepth(depth) {
-        if (!depthToIndexMap.has(depth)) {
-            const newIndex = nextIndex++;
-            depthToIndexMap.set(depth, newIndex);
-            mapForStorage[newIndex] = {
-                trackBuffer: [],
-                functionStorage: {}
-            };
-        }
-        return depthToIndexMap.get(depth);
+    function createFrame(depth) {
+        const newIndex = nextIndex++;
+        frameByDepth.set(depth, newIndex);
+        mapForStorage[newIndex] = {
+            trackBuffer: [],
+            functionStorage: {}
+        };
+        return newIndex;
     }
     const timeParseStreamStart = Date.now();
     await new Promise((resolve, reject) => {
@@ -991,8 +992,33 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
     traceDebug.save("trace_summary.json", traceSummary);
 
     function processTrace(trace, nextTrace) {
-        const currentIndex = getOrCreateIndexForDepth(trace.depth);
-        
+        const currentIndex = frameByDepth.get(trace.depth) ?? createFrame(trace.depth);
+
+        // Un nuovo frame esiste solo se la depth aumenta davvero: le call verso EOA,
+        // precompile o fallite prima di eseguire codice non ne aprono nessuno.
+        const enteredFrame = nextTrace && nextTrace.depth > trace.depth ? createFrame(nextTrace.depth) : null;
+        if (CALL_OPCODES.has(trace.op)) {
+            const isCreate = trace.op.startsWith("CREATE");
+            callRecords.push({
+                callType: trace.op,
+                to: isCreate ? null : ensureHexPrefix(stripHexPrefix(trace.stack[trace.stack.length - 2]).slice(-40)),
+                parentFrame: currentIndex,
+                frame: enteredFrame
+            });
+        }
+        // Storage e SSTORE vanno raccolti fuori dalla catena if/else: SLOAD e SSTORE seguono
+        // spesso un KECCAK256 e verrebbero assorbiti dal ramo che ne legge il risultato.
+        if (trace.op === "SLOAD" || trace.op === "SSTORE") {
+            Object.assign(
+                mapForStorage[currentIndex].functionStorage,
+                normalizeStorageEntries(trace.storage)
+            );
+        }
+        if (trace.op === "SSTORE") {
+            sstoreOptimization.push(trace.stack);
+            sstoreBuffer.push(trace.stack[trace.stack.length - 1]);
+        }
+
         if (trace.op === "KECCAK256") {
             bufferPC = trace.pc;
             const stackLength = trace.stack.length;
@@ -1010,7 +1036,6 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
                 mapForStorage[currentIndex].functionStorage,
                 normalizeStorageEntries(trace.storage)
             );
-            depthToIndexMap.delete(trace.depth);
             
         } else if (trace.pc === (bufferPC + 1)) {
             bufferPC = -10;
@@ -1035,15 +1060,6 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
                 mapForStorage[currentIndex].trackBuffer[lastIdx].indexSum = trace.stack[trace.stack.length - 2];
             }
             
-        } else if (trace.op === "SSTORE") {
-            sstoreOptimization.push(trace.stack);
-            sstoreBuffer.push(trace.stack[trace.stack.length - 1]);
-            
-            Object.assign(
-                mapForStorage[currentIndex].functionStorage,
-                normalizeStorageEntries(trace.storage)
-            );
-            
         } else if (trace.op === "CALL" || trace.op === "DELEGATECALL" || trace.op === "STATICCALL") {
             const offsetBytes = trace.stack[trace.op === "CALL" ? trace.stack.length - 4 : trace.stack.length - 3];
             const lengthBytes = trace.stack[trace.op === "CALL" ? trace.stack.length - 5 : trace.stack.length - 4];
@@ -1060,9 +1076,6 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
                 inputsCall: ""
             };
             
-            // Pre-create structure for the next depth
-            getOrCreateIndexForDepth(trace.depth + 1);
-            mapForStorage[currentIndex].contractAddress=call.to
            if(trace.memory){
                let stringMemory = joinMemoryWords(trace.memory);
                stringMemory = stringMemory.slice(
@@ -1072,13 +1085,6 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
                call.inputsCall = stringMemory;
                internalCalls.push(call);
            }
-            
-            
-        } else if (trace.op === "SLOAD") {
-            Object.assign(
-                mapForStorage[currentIndex].functionStorage,
-                normalizeStorageEntries(trace.storage)
-            );
         }
     }
    
@@ -1101,7 +1107,7 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
                 let test = i;
                 
                 while (flag === false) {
-                    if (!(web3.utils.hexToNumber(ensureHexPrefix(publicTrackBuffer[test].hexStorageIndex)) < 300)) {
+                    if (!publicTrackBuffer[test].hexStorageIndex || !(web3.utils.hexToNumber(ensureHexPrefix(publicTrackBuffer[test].hexStorageIndex)) < 300)) {
                         if (test > 0) {
                             test--;
                         } else {
@@ -1124,7 +1130,7 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
         finalShaTraces = regroupShatrace(finalShaTraces);
         timePerformance.time_processTraceErigon += Date.now() - timeProcessTraceStart;
         // salvato prima della decodifica, che può modificare questi oggetti
-        traceDebug.save("storage_map.json", { mapForStorage, finalShaTraces, sstoreObject, internalCalls });
+        traceDebug.save("storage_map.json", { mapForStorage, finalShaTraces, sstoreObject, internalCalls, callRecords });
         let internalStorage = [];
         //dal mapping della struttura alla key 1 è associata la chiamata pubblica quindi la posso passare direttamente "hardcoded"
         //TODO: Time decodeStorage public
@@ -1154,7 +1160,11 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
         if(extractionOption.storageInternalTransactio==1){
             try{
              const timeBeforeAssignStorage = Date.now();
-             assignStorageToTheInternal(internalTxs,mapForStorage);
+             const unmatched = assignStorageToTheInternal(internalTxs,mapForStorage,callRecords);
+             if (unmatched.length > 0) {
+                 extractionOutcome.warnings.push(`storage non assegnato a ${unmatched.length} chiamate internal`);
+                 traceDebug.append("errors.jsonl", { step: "assignStorageToTheInternal", unmatched });
+             }
              timePerformance.time_assignStorageToTheInternalErigon += Date.now() - timeBeforeAssignStorage;
             }catch(err){
                 console.log("error in assignStorageToTheInternal")
@@ -1523,7 +1533,7 @@ function createShatrace(singleObject, sstoreBuffer, web3) {
             let test = i;
 
             while (flag === false) {
-                if (!(web3.utils.hexToNumber(ensureHexPrefix(singleObject.trackBuffer[test].hexStorageIndex)) < 300)) {
+                if (!singleObject.trackBuffer[test].hexStorageIndex || !(web3.utils.hexToNumber(ensureHexPrefix(singleObject.trackBuffer[test].hexStorageIndex)) < 300)) {
                     if (test > 0) {
                         test--;
                     } else {
@@ -1543,15 +1553,45 @@ function createShatrace(singleObject, sstoreBuffer, web3) {
     delete singleObject.trackBuffer;
 } 
 
-function assignStorageToTheInternal(internalTxs,mapForStorage,index=2){
-    for(let txs of internalTxs){
-        txs.finalShaTraces = mapForStorage[index]?.finalShaTraces || [];
-        txs.functionStorage = mapForStorage[index]?.functionStorage || {};
-        index++;
-        if(txs.calls && txs.calls.length>0){
-            assignStorageToTheInternal(txs.calls,mapForStorage,index);
+/**
+ * Assegna a ogni internal (albero del callTracer) lo storage del frame che ha eseguito.
+ * L'abbinamento segue la struttura dell'albero: tra le chiamate fatte dallo stesso frame
+ * si cerca, in ordine, quella con stesso opcode e stesso destinatario.
+ * Restituisce le internal per cui non è stata trovata corrispondenza nella trace.
+ */
+function assignStorageToTheInternal(internalTxs, mapForStorage, callRecords) {
+    const recordsByParent = new Map();
+    for (const record of callRecords) {
+        if (!recordsByParent.has(record.parentFrame)) recordsByParent.set(record.parentFrame, []);
+        recordsByParent.get(record.parentFrame).push(record);
+    }
+    const unmatched = [];
+
+    function assign(txsList, parentFrame) {
+        const records = recordsByParent.get(parentFrame) || [];
+        let cursor = 0;
+        for (const txs of txsList) {
+            const isCreate = txs.type?.startsWith("CREATE");
+            const position = records.findIndex((record, i) => i >= cursor &&
+                record.callType === txs.type &&
+                (isCreate || record.to.toLowerCase() === txs.to?.toLowerCase()));
+            let frame = null;
+            if (position !== -1) {
+                frame = records[position].frame;
+                cursor = position + 1;
+            } else if (txs.type !== "SELFDESTRUCT") { // non ha un opcode di call né storage proprio
+                unmatched.push({ callId: txs.callId, type: txs.type, to: txs.to });
+            }
+            txs.finalShaTraces = mapForStorage[frame]?.finalShaTraces || [];
+            txs.functionStorage = mapForStorage[frame]?.functionStorage || {};
+            if (txs.calls && txs.calls.length > 0) {
+                assign(txs.calls, frame);
+            }
         }
     }
+
+    assign(internalTxs, 1);
+    return unmatched;
 }
 
 async function decodeInteralTxsStorage(internalTxs,web3){

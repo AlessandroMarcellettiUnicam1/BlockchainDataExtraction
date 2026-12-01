@@ -3,6 +3,7 @@ const fs = require('fs');
 let web3;
 let mainContractName;
 let contractCompiled;
+let storageTypes = {};
 function ensureHexPrefix(value) {
     if (value === undefined || value === null) return "0x";
     const stringValue = String(value);
@@ -28,6 +29,8 @@ async function optimizedDecodeValues(sstore, contractTree, shaTraces, functionSt
     web3 = web3Variable;
     contractCompiled = contractCompiledPassed;
     mainContractName = mainContract
+    // dimensioni dei tipi, servono per estrarre le variabili che condividono uno slot
+    storageTypes = (contractCompiled && getMainContractCompiled(mainContractName)?.storageLayout?.types) || {};
     let shatracesProcessed = new Set();
     let resultOfPreprocessing = []
 
@@ -65,8 +68,9 @@ async function optimizedDecodeValues(sstore, contractTree, shaTraces, functionSt
             return obj;
         });
 
-        result = expandedResult.filter(obj => obj.variableRawValue !== undefined && obj.variableValue !== undefined);
-        result = removeStructFormOutput(result);
+        // le struct non hanno un valore proprio: vanno scomposte nei membri prima del filtro
+        result = removeStructFormOutput(expandedResult)
+            .filter(obj => obj.variableRawValue !== undefined && obj.variableValue !== undefined);
         result = removeDuplicate(result);
 
         return result;
@@ -117,12 +121,12 @@ function decodingSimpleStorage(mainContract,functionStorage,shatracesProcessed,c
         if (!shatracesProcessed.has(storageKey) && web3.utils.hexToNumber(ensureHexPrefix(cleanStorageKey)) < 9999999) {
             const slotNumber = web3.utils.hexToNumber(ensureHexPrefix(cleanStorageKey));
             const variablePerSlot = getContractVariable(slotNumber, contractTree, functionName, mainContract);
-            const variables = variablePerSlot.length > 1
-                ? newReadVarFormOffset(variablePerSlot, functionStorage)
-                : [variablePerSlot[0]];
+            const isSharedSlot = variablePerSlot.length > 1;
+            const variables = isSharedSlot ? variablePerSlot : [variablePerSlot[0]];
             variables.forEach((e) => {
                 if (e) {
-                    e.value = functionStorage[e.contentSlot];
+                    const word = functionStorage[e.contentSlot];
+                    e.value = isSharedSlot ? extractFromSlot(word, e) : word;
                     resultOfPreprocessing.push(e);
                 }
             });
@@ -152,38 +156,35 @@ function removeDuplicate(result){
 function removeStructFormOutput(result){
     let outputResult=[]
     result.forEach((element)=>{
-        if(element.type.includes("struct")){
-            extractElementFromStruct(element,outputResult);
+        if(element.type?.includes("struct") && Array.isArray(element.element)){
+            extractElementFromStruct(element.element,element.variableName||"",element.type,outputResult);
         }else{
             outputResult.push(element);
-            
+
         }
     })
     return outputResult;
 }
-function extractElementFromStruct(element,outputResult){
-    element.element.forEach((e)=>{
-        if(e.type.includes("struct")){
-            extractElementFromStruct(e,outputResult);
-        }else if(e.type.includes("array") && Array.isArray(e.decodedValue)){
-            let name=element.name?element.name:"";
-            e.decodedValue.forEach((arrayElement)=>{
+// il nome di ogni riga è il percorso del membro: variabile_membro[_membroAnnidato][_indice]
+function extractElementFromStruct(members,prefix,structType,outputResult){
+    members.forEach((e)=>{
+        const variableName=prefix+"_"+e.label;
+        if(Array.isArray(e.element)){
+            extractElementFromStruct(e.element,variableName,e.type,outputResult);
+        }else if(Array.isArray(e.decodedValue)){
+            e.decodedValue.forEach((arrayElement,i)=>{
                 outputResult.push({
-                    type:e.type,
-                    variableName:name+"_"+e.label,
-                    variableRawValue:e.contentSlot,
+                    type:structType+"_"+e.type,
+                    variableName:variableName+"_"+i,
+                    variableRawValue:Array.isArray(e.value)?e.value[i]:e.value,
                     variableValue:arrayElement
                 })
             })
-            
-            
         }else{
-
-            let name=e.name?e.name:"";
             outputResult.push({
-                type:element.type+"_"+e.type,
-                variableName:name+"_"+e.label,
-                variableRawValue:e.contentSlot,
+                type:structType+"_"+e.type,
+                variableName,
+                variableRawValue:e.value,
                 variableValue:e.decodedValue
             })
         }
@@ -214,7 +215,7 @@ function readComplexData(variable, shaTraces, functionStorage,shatracesProcessed
     }else if (variableType.includes("string")){
         return readString(variable,shaTraces,functionStorage,shatracesProcessed,arrayShaTrace);
     }else{
-        variable.value=functionStorage[variable.contentSlot];
+        variable.value=extractFromSlot(functionStorage[variable.contentSlot],variable);
         return variable;
     }
 }
@@ -266,7 +267,7 @@ function readStructFromComplexData(variable, shaTraces, functionStorage,shatrace
         element.contentSlot=web3.utils.padLeft( web3.utils.numberToHex(slotElementStruct).slice(2),64);
         shatracesProcessed.add(element.contentSlot);
         element=readComplexData(element,shaTraces,functionStorage,shatracesProcessed,arrayShaTrace)
-        variable.element.push(element)
+        if(element) variable.element.push(element) // undefined per i tipi non supportati
     })
     return variable;
 }
@@ -432,14 +433,16 @@ function readStructFromDynamicArary(variable,shaTraces,functionStorage,shatraces
         let slotElementStruct;
         
         if(web3.utils.hexToNumber(ensureHexPrefix(variable.contentSlot))>9999999){
-            let slotToReach= (web3.utils.hexToNumber(ensureHexPrefix(variable.arrayLength))-1)*members.length
-            slotElementStruct=(BigInt(element.slot)+BigInt(slotToReach))+web3.utils.hexToNumber(ensureHexPrefix(variable.contentSlot))
+            // gli slot per elemento non coincidono col numero di membri (membri impacchettati o su più slot)
+            const slotsPerElement=getTypeSlots(variable.type) ?? members.length;
+            const slotToReach=(BigInt(ensureHexPrefix(variable.arrayLength))-1n)*BigInt(slotsPerElement);
+            slotElementStruct=(BigInt(element.slot)+slotToReach)+web3.utils.hexToNumber(ensureHexPrefix(variable.contentSlot))
         }
         element.slot=slotElementStruct;
         element.contentSlot=web3.utils.padLeft( web3.utils.numberToHex(slotElementStruct).slice(2),64);
         shatracesProcessed.add(element.contentSlot);
         element=readComplexData(element,shaTraces,functionStorage,shatracesProcessed,arrayShaTrace)
-        variable.element.push(element)
+        if(element) variable.element.push(element) // undefined per i tipi non supportati
     })
     return variable;
 }
@@ -580,6 +583,14 @@ function decodeValue(variable,functionStorage,contractCompiled){
         return decodePartialPrimitive(variable,functionStorage,contractCompiled);
     }
 }
+/**
+ * Number solo se il valore è rappresentabile esattamente, altrimenti stringa decimale
+ * (Number() oltre 2^53 arrotonda e produce notazione esponenziale).
+ */
+function uintToValue(hexValue){
+    const number = BigInt(ensureHexPrefix(hexValue));
+    return number <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(number) : number.toString();
+}
 function decodePrimitive(variable,functionStorage){
     let type=variable.type;
     try{
@@ -591,7 +602,7 @@ function decodePrimitive(variable,functionStorage){
             // precisione e produrrebbe notazione esponenziale (es. 5e+25)
             return BigInt(ensureHexPrefix(value)).toString();
         } else if (type.includes("uint")) {
-            return Number(web3.utils.hexToNumber(ensureHexPrefix(value)));
+            return uintToValue(value);
         } else if (type.includes("bool")) {
             return web3.eth.abi.decodeParameter("bool", ensureHexPrefix(value));
         } else if (type.includes("bytes")) {
@@ -611,7 +622,7 @@ function decodePrimitive(variable,functionStorage){
             return undefined
         }
     }catch(err){
-        console.log("error in the extraction of the value")
+        console.log(`error in the extraction of the value: ${variable.label || variable.variableName} type=${type} value=${JSON.stringify(variable.value)} -> ${err.message}`);
         return undefined;
     }
 }
@@ -623,6 +634,7 @@ function decodePartialPrimitive(variable,functionStorage,contractCompiled){
     // let type=variable.type;
     if (type.includes("enum")) {
         let value = variable.value;
+        if (value === undefined) return variable;
         let bigIntvalue = web3.eth.abi.decodeParameter("uint256", ensureHexPrefix(value));
         return Number(bigIntvalue);
     }else if (type.includes("array")){
@@ -653,7 +665,7 @@ function readStruct(variable,functionStorage,contractCompiled){
             element.slot=slotElementStruct;
             element.contentSlot=web3.utils.padLeft( web3.utils.numberToHex(slotElementStruct).slice(2),64);
             if(functionStorage[element.contentSlot]){
-                element.value=functionStorage[element.contentSlot];
+                element.value=extractFromSlot(functionStorage[element.contentSlot],element);
                 variable.element.push(element);
             }
             // if(slotElementStruct===Number(web3.utils.hexToNumber(ensureHexPrefix(variable.contentSlot))) ){
@@ -666,6 +678,7 @@ function readStruct(variable,functionStorage,contractCompiled){
     }
 }
 function decodeArray(variable,functionStorage){
+    if(variable.value===undefined) return variable;
     if(variable.type.includes("uint")){
         if(variable.type.includes("dyn")){
             return decodeUintArrayDynamic(variable,functionStorage);
@@ -749,7 +762,7 @@ function decodeUintArray(variable,functionStorage){
             let endOfTheElement = startOfTheElement - charsForElement;
             let valueExatracted = variable.value.slice(endOfTheElement,startOfTheElement);
             let valuePadded=web3.utils.padLeft(valueExatracted,64);
-            variable.decodedValue.push(web3.utils.hexToNumber(ensureHexPrefix(valuePadded)));
+            variable.decodedValue.push(uintToValue(valuePadded));
         }
         return variable;
     }
@@ -804,6 +817,12 @@ function getContractVariable(slotIndex, contractTree, functionName, mainContract
                         offset:contractTree[contractId].storage[i].offset,
                         contentSlot:web3.utils.padLeft( web3.utils.numberToHex(slotIndex).slice(2),64) 
                     }
+                    if (variable.type.startsWith("t_struct")) {
+                        const distance = Number(slotIndex) - Number(variable.slot);
+                        // uno slot fuori dalla struct non le appartiene
+                        if (!(distance >= 0 && distance < getTypeSlots(variable.type))) continue;
+                        variable.contentSlot = web3.utils.padLeft(web3.utils.numberToHex(Number(variable.slot)).slice(2), 64);
+                    }
                     contractVariables.push(variable);
                 }
             }
@@ -812,6 +831,11 @@ function getContractVariable(slotIndex, contractTree, functionName, mainContract
     return contractVariables;
 }
 
+
+function getTypeSlots(type) {
+    const bytes = Number(storageTypes[type]?.numberOfBytes);
+    return bytes ? Math.ceil(bytes / 32) : undefined;
+}
 
 function getStructMembersByVariable(variable, mainContractCompiled) {
     let storageLayout;
@@ -861,6 +885,10 @@ function getStructMembersByVariable(variable, mainContractCompiled) {
             }
         }
     });
+    // le struct annidate non corrispondono a nessuna variabile di primo livello: si cercano per tipo
+    if (members.length === 0 && storageTypes[variable.type]?.members) {
+        members = structuredClone(storageTypes[variable.type].members);
+    }
     return members;
 }
 
@@ -875,44 +903,18 @@ function getMainContractCompiled(mainContract) {
     return null;
 }
 
-function newReadVarFormOffset(variables, functionStorage) {
-    const storageStringLength = 64;
-    for (let i=0;i<variables.length;i++){
-        let value = functionStorage[variables[i].contentSlot];
-        variables[i].value="";
-        if(variables[i+1]!== undefined){
-            if(variables[i].type.includes("uint") && !variables[i].type.includes("256")){
-                let typeSize=variables[i].type.split("uint")[1].split(")")[0]
-                const charsForElement = typeSize / 4;
-                //*2 perché la lunghezza di uno slot in memoria è da 64 invece che da 32 
-                const endOfTheElement = storageStringLength - (variables[i].offset * 2);
-                const startOfTheElement = endOfTheElement - charsForElement;
-                let result = value.slice(startOfTheElement, endOfTheElement);
-                variables[i].value=web3.utils.padLeft(result,64);
-            }else if(variables[i].type.includes("bytes") && !variables[i].type.includes("32")){
-                let typeSize=variables[i].type.split("bytes")[1].split(")")[0]
-                const charsForElement = typeSize * 2;
-                //*2 perché la lunghezza di uno slot in memoria è da 64 invece che da 32 
-                const endOfTheElement = storageStringLength - (variables[i].offset * 2);
-                const startOfTheElement = endOfTheElement - charsForElement;
-                let result = value.slice(startOfTheElement, endOfTheElement);
-                variables[i].value=web3.utils.padLeft(result,64);
-            }else {
-
-                const endOfTheElement = storageStringLength - (variables[i+1].offset * 2);
-                const startOfTheElement = storageStringLength - (variables[i].offset * 2);
-                let result = value.slice(endOfTheElement,startOfTheElement);
-                variables[i].value=web3.utils.padLeft(result,64);
-            }
-        }else{
-            const endOfTheElement = storageStringLength - (variables[i].offset * 2);
-            const startOfTheElement = storageStringLength - endOfTheElement;
-            let result = value.slice(startOfTheElement, endOfTheElement);
-            variables[i].value=web3.utils.padLeft(result,64);
-        }
-        
-    }
-   return variables;
-    
+/**
+ * Estrae dalla parola di 32 byte la porzione di una variabile.
+ * Solidity impacchetta nello stesso slot più variabili piccole partendo dal byte meno
+ * significativo: `offset` si conta quindi da destra, la dimensione viene dal layout di solc.
+ * Il risultato è riportato a 64 caratteri, come una parola intera.
+ * I tipi da 32 byte o più (o di dimensione sconosciuta) restituiscono la parola invariata.
+ */
+function extractFromSlot(word, variable) {
+    const size = Number(storageTypes[variable.type]?.numberOfBytes);
+    if (!word || !(size < 32)) return word;
+    const hex = (word.startsWith("0x") ? word.slice(2) : word).padStart(64, "0");
+    const end = 64 - Number(variable.offset || 0) * 2;
+    return hex.slice(end - size * 2, end).padStart(64, "0");
 }
 module.exports = { optimizedDecodeValues };
