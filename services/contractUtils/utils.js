@@ -183,8 +183,23 @@ async function getCompiledData(contracts, contractName,compilerVersion) {
     try {
         solcSnapshot = await compileInChildProcess(input,compilerVersion);
     } catch (err) {
-        console.error( err.message);
-        return {};
+        // Se il binario indicato da Etherscan non esiste (es. nightly/versione non pubblicata),
+        // ripiego sulla versione ricavata dai pragma del sorgente.
+        const fallbackVersion = typeof solidityVersion === "string"
+            ? solidityVersion.replace(/^soljson-/, "").replace(/\.js$/, "")
+            : "";
+        if (/Not Found/i.test(err.message) && fallbackVersion && fallbackVersion !== compilerVersion) {
+            console.warn(`Binario solc ${compilerVersion} non trovato, riprovo con ${fallbackVersion}`);
+            try {
+                solcSnapshot = await compileInChildProcess(input, fallbackVersion);
+            } catch (err2) {
+                console.error(err2.message);
+                return {};
+            }
+        } else {
+            console.error( err.message);
+            return {};
+        }
     }
     const output = solcSnapshot;
     let contractCompiled = output

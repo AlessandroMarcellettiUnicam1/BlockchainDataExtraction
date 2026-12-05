@@ -424,6 +424,11 @@ Nel caso di una struttura non è una semplice somme della lunghezza ma devo cons
 Se la struttura è composta da 9 elementi (semplici) salterò non di length e basta ma di 9* lenght.
 */
 function readStructFromDynamicArary(variable,shaTraces,functionStorage,shatracesProcessed,arrayShaTrace){
+    // lunghezza dell'array non presente nello storage della chiamata: nessun elemento decodificabile
+    if(!variable.arrayLength){
+        variable.element=[];
+        return variable;
+    }
     let members=getStructMembersByVariable(variable,contractCompiled);
     // if(Number(variable.slot)!==web3.utils.hexToNumber(ensureHexPrefix(variable.contentSlot))){
     //     variable.contentSlot=web3.utils.padLeft( web3.utils.numberToHex(variable.slot).slice(2),64);        
@@ -533,6 +538,11 @@ function decodeOptimizeBytesDynamicArray(variable,shaTraces ,functionStorage,sha
     let keySlot=web3.utils.keccak256(ensureHexPrefix(variable.contentSlot)).slice(2);
     variable.value=functionStorage[keySlot]
     let typeSize=parseInt(variable.type.split(")")[0].split("bytes")[1]);
+    // lo slot con la lunghezza può non essere stato toccato dalla chiamata: array non decodificabile
+    if(!functionStorage[variable.contentSlot] || !variable.value){
+        variable.value=[];
+        return variable;
+    }
     let arrayLength=web3.utils.hexToNumber(ensureHexPrefix(functionStorage[variable.contentSlot]));
     let charsForElement = typeSize *2;
     const slotLength = 64;
@@ -551,6 +561,11 @@ function decodeOptimizeUintDynamicArray(variable,shaTraces ,functionStorage,shat
     let keySlot=web3.utils.keccak256(ensureHexPrefix(variable.contentSlot)).slice(2);
     variable.value=functionStorage[keySlot]
     let typeSize=parseInt(variable.type.split(")")[0].split("uint")[1]);
+    // lo slot con la lunghezza può non essere stato toccato dalla chiamata: array non decodificabile
+    if(!functionStorage[variable.contentSlot] || !variable.value){
+        variable.value=[];
+        return variable;
+    }
     let arrayLength=web3.utils.hexToNumber(ensureHexPrefix(functionStorage[variable.contentSlot]));
     let charsForElement = typeSize / 4;
     const slotLength = 64;
