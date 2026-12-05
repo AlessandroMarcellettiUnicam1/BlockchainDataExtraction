@@ -10,7 +10,8 @@ const storageStateSchema = new mongoose.Schema({
     variableName: {type: String},
     type: {type: String},
     variableValue: {type: String},
-    variableRawValue: {type: String}
+    variableRawValue: {type: String},
+    accessType: {type: String, enum: ["read", "write", "readwrite"]} // SLOAD / SSTORE / entrambi
 }, { _id : false });
 
 const eventSchema = new mongoose.Schema({

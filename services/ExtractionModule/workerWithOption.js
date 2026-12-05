@@ -711,6 +711,9 @@ async function getTraceStorage(traceDebugged, networkData, functionName, transac
     let keccakBeforeAdd = {};
     let finalShaTraces = [];
     let tempInternalCallArray=[];
+    // slot letti (SLOAD) e scritti (SSTORE) dalla chiamata pubblica: servono a calcolare accessType
+    const readSlots = new Set();
+    const writtenSlots = new Set();
     try{
         if (traceDebugged.structLogs) {
             const CALL_OPCODES = ["CALL", "DELEGATECALL", "STATICCALL", "CALLCODE"];
@@ -718,6 +721,12 @@ async function getTraceStorage(traceDebugged, networkData, functionName, transac
             tempInternalCallArray  = traceDebugged.structLogs.filter((step) =>CALL_OPCODES.includes(step.op));
 
             for (const trace of traceDebugged.structLogs) {
+                // fuori dalla catena if/else: SLOAD/SSTORE non devono essere assorbiti dagli altri rami.
+                // In cima allo stack c'è lo slot sia per SLOAD sia per SSTORE.
+                if ((trace.op === "SLOAD" || trace.op === "SSTORE") && trace.depth==1 && trace.stack?.length) {
+                    const accessedSlot = web3.utils.padLeft(stripHexPrefix(trace.stack[trace.stack.length - 1]), 64).toLowerCase();
+                    (trace.op === "SLOAD" ? readSlots : writtenSlots).add(accessedSlot);
+                }
                 if (trace.op === "KECCAK256" && trace.depth==1) {
                     bufferPC = trace.pc;
                     const stackLength = trace.stack.length;
@@ -843,7 +852,7 @@ async function getTraceStorage(traceDebugged, networkData, functionName, transac
         let internalStorage=[];
         if(extractionOption.internalStorage!=0){
             const timeBeforeOptimizedDecode = Date.now();
-            internalStorage=contractTree && contractTree.storageLayoutFlag?await optimizedDecodeValues(sstoreObject, contractTree.fullContractTree, finalShaTraces, functionStorage, functionName, mainContract,web3,contractTree.contractCompiled):[];
+            internalStorage=contractTree && contractTree.storageLayoutFlag?await optimizedDecodeValues(sstoreObject, contractTree.fullContractTree, finalShaTraces, functionStorage, functionName, mainContract,web3,contractTree.contractCompiled,{readSlots,writtenSlots}):[];
             timePerformance.time_optimizedDecodeValuesStandard = (timePerformance.time_optimizedDecodeValuesStandard || 0) + (Date.now() - timeBeforeOptimizedDecode);
         }
         let internalTxs=[]
@@ -944,7 +953,10 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
         frameByDepth.set(depth, newIndex);
         mapForStorage[newIndex] = {
             trackBuffer: [],
-            functionStorage: {}
+            functionStorage: {},
+            // slot letti (SLOAD) e scritti (SSTORE) dal frame: servono a calcolare accessType
+            readSlots: new Set(),
+            writtenSlots: new Set()
         };
         return newIndex;
     }
@@ -1013,6 +1025,13 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
                 mapForStorage[currentIndex].functionStorage,
                 normalizeStorageEntries(trace.storage)
             );
+            // in cima allo stack (già normalizzato a 64 caratteri senza 0x) c'è lo slot
+            // sia per SLOAD sia per SSTORE: trace.storage da solo non distingue letture e scritture
+            const accessedSlot = trace.stack?.[trace.stack.length - 1];
+            if (accessedSlot) {
+                const frame = mapForStorage[currentIndex];
+                (trace.op === "SLOAD" ? frame.readSlots : frame.writtenSlots).add(accessedSlot.toLowerCase());
+            }
         }
         if (trace.op === "SSTORE") {
             sstoreOptimization.push(trace.stack);
@@ -1138,7 +1157,7 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
         if (extractionOption.internalStorage != 0) {
             const timeBeforeOptimizedDecode = Date.now();
             internalStorage = contractTree && contractTree.storageLayoutFlag 
-                ? await optimizedDecodeValues(sstoreObject, contractTree.fullContractTree, mapForStorage["1"].finalShaTraces, mapForStorage["1"].functionStorage, functionName, mainContract, web3, contractTree.contractCompiled)
+                ? await optimizedDecodeValues(sstoreObject, contractTree.fullContractTree, mapForStorage["1"].finalShaTraces, mapForStorage["1"].functionStorage, functionName, mainContract, web3, contractTree.contractCompiled, mapForStorage["1"])
                 : [];
             timePerformance.time_optimizedDecodeValuesErigon += Date.now() - timeBeforeOptimizedDecode;
         }
@@ -1238,6 +1257,9 @@ async function getTraceStorageInputStream(
       mapForStorage[newIndex] = {
         trackBuffer: [],
         functionStorage: {},
+        // slot letti (SLOAD) e scritti (SSTORE) dal frame: servono a calcolare accessType
+        readSlots: new Set(),
+        writtenSlots: new Set(),
       };
     }
     return depthToIndexMap.get(depth);
@@ -1247,6 +1269,15 @@ async function getTraceStorageInputStream(
 
   function processTrace(trace, nextTrace) {
     const currentIndex = getOrCreateIndexForDepth(trace.depth);
+
+    // fuori dalla catena if/else, che assorbirebbe un SSTORE subito dopo un KECCAK256.
+    // In cima allo stack (già normalizzato a 64 caratteri senza 0x) c'è lo slot sia per SLOAD sia per SSTORE.
+    if ((trace.op === "SLOAD" || trace.op === "SSTORE") && trace.stack?.length) {
+      const frame = mapForStorage[currentIndex];
+      (trace.op === "SLOAD" ? frame.readSlots : frame.writtenSlots).add(
+        trace.stack[trace.stack.length - 1].toLowerCase(),
+      );
+    }
 
     if (trace.op === "KECCAK256") {
       bufferPC = trace.pc;
@@ -1476,6 +1507,7 @@ async function getTraceStorageInputStream(
               mainContract,
               web3,
               contractTree.contractCompiled,
+              mapForStorage["1"],
             )
           : [];
       localMetrics.time_optimizedDecodeValuesStandard = parseFloat(
@@ -1584,6 +1616,8 @@ function assignStorageToTheInternal(internalTxs, mapForStorage, callRecords) {
             }
             txs.finalShaTraces = mapForStorage[frame]?.finalShaTraces || [];
             txs.functionStorage = mapForStorage[frame]?.functionStorage || {};
+            txs.readSlots = mapForStorage[frame]?.readSlots;
+            txs.writtenSlots = mapForStorage[frame]?.writtenSlots;
             if (txs.calls && txs.calls.length > 0) {
                 assign(txs.calls, frame);
             }
@@ -1609,7 +1643,7 @@ async function decodeInteralTxsStorage(internalTxs,web3){
         let storageState=[];
         try{
             storageState = contractTree && contractTree.storageLayoutFlag
-                ? await optimizedDecodeValues(null, contractTree.fullContractTree, txs.finalShaTraces, txs.functionStorage, txs.activity, txs.contractCalledName, web3, contractTree.contractCompiled)
+                ? await optimizedDecodeValues(null, contractTree.fullContractTree, txs.finalShaTraces, txs.functionStorage, txs.activity, txs.contractCalledName, web3, contractTree.contractCompiled, { readSlots: txs.readSlots, writtenSlots: txs.writtenSlots })
                 : [];
         }catch(err){
             console.log("error in decoding stoarge internal ")
@@ -1630,6 +1664,8 @@ async function decodeInteralTxsStorage(internalTxs,web3){
         txs.storageState=storageState;
         delete txs['finalShaTraces'];
         delete txs['functionStorage'];
+        delete txs['readSlots'];
+        delete txs['writtenSlots'];
         const timeAfterDecodeStorageInternal=Date.now()
         timePerformance.time_decodeStorage_internalTx+=timeAfterDecodeStorageInternal-timeBeforeDecodeStorageInteral;
         

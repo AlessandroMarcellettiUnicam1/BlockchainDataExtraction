@@ -4,6 +4,36 @@ let web3;
 let mainContractName;
 let contractCompiled;
 let storageTypes = {};
+let accessInfo = null;
+let touchedSlots = new Set();
+
+function normalizeSlot(slot) {
+    const hex = String(slot).startsWith("0x") ? String(slot).slice(2) : String(slot);
+    return hex.toLowerCase().padStart(64, "0");
+}
+/**
+ * Classifica una variabile in base agli slot che la compongono:
+ * "read" (solo SLOAD), "write" (solo SSTORE), "readwrite" (entrambi).
+ * Restituisce undefined se non ci sono informazioni di accesso o nessuno slot è stato toccato da SLOAD/SSTORE.
+ */
+function classifyAccess(slots) {
+    if (!accessInfo || !slots) return undefined;
+    let read = false;
+    let written = false;
+    for (const slot of slots) {
+        const key = normalizeSlot(slot);
+        if (accessInfo.readSlots.has(key)) read = true;
+        if (accessInfo.writtenSlots.has(key)) written = true;
+    }
+    if (read && written) return "readwrite";
+    if (written) return "write";
+    if (read) return "read";
+    return undefined;
+}
+function tagSlots(result, slots) {
+    if (Array.isArray(result)) result.forEach((r) => tagSlots(r, slots));
+    else if (result && typeof result === "object") result._slots = slots;
+}
 function ensureHexPrefix(value) {
     if (value === undefined || value === null) return "0x";
     const stringValue = String(value);
@@ -20,12 +50,24 @@ function ensureHexPrefix(value) {
  * @param {string} mainContract - The main contract name.
  * @param {Object} web3Variable - The web3 instance.
  * @param {Object} contractCompiledPassed - The compiled contract object.
+ * @param {{readSlots: Set<string>, writtenSlots: Set<string>}} [accessInfoPassed] - slot (64 hex senza 0x)
+ *        letti da SLOAD e scritti da SSTORE; se presente ogni riga riceve `accessType` ("read" | "write" | "readwrite").
  * @returns {Promise<Array>} - A promise that resolves to an array of decoded values.
  */
-async function optimizedDecodeValues(sstore, contractTree, shaTraces, functionStorage, functionName, mainContract, web3Variable, contractCompiledPassed) {
+async function optimizedDecodeValues(sstore, contractTree, shaTraces, functionStorage, functionName, mainContract, web3Variable, contractCompiledPassed, accessInfoPassed) {
     const safeShaTraces = (shaTraces && Array.isArray(shaTraces)) ? shaTraces : [];
-    const safeFunctionStorage = (functionStorage && typeof functionStorage === 'object') ? functionStorage : {};
-    
+    const rawFunctionStorage = (functionStorage && typeof functionStorage === 'object') ? functionStorage : {};
+    // le chiavi di functionStorage lette durante la decodifica di una variabile sono gli slot che la compongono
+    // (slot base, slot derivati da keccak, blocchi di stringa): servono a classificare la variabile
+    touchedSlots = new Set();
+    const safeFunctionStorage = new Proxy(rawFunctionStorage, {
+        get(target, key, receiver) {
+            if (typeof key === "string") touchedSlots.add(key);
+            return Reflect.get(target, key, receiver);
+        }
+    });
+    accessInfo = accessInfoPassed && accessInfoPassed.readSlots && accessInfoPassed.writtenSlots ? accessInfoPassed : null;
+
     web3 = web3Variable;
     contractCompiled = contractCompiledPassed;
     mainContractName = mainContract
@@ -34,7 +76,7 @@ async function optimizedDecodeValues(sstore, contractTree, shaTraces, functionSt
     let shatracesProcessed = new Set();
     let resultOfPreprocessing = []
 
-    const hasStorageKeys = Object.keys(safeFunctionStorage).length > 0;
+    const hasStorageKeys = Object.keys(rawFunctionStorage).length > 0;
     const hasTraces = safeShaTraces.length > 0;
 
     if (hasStorageKeys || hasTraces) {
@@ -47,13 +89,15 @@ async function optimizedDecodeValues(sstore, contractTree, shaTraces, functionSt
         
         result=result.filter(item => item !== undefined);
         result = result.map(obj => {
-            const { name, value, decodedValue, slot, offset, contentSlot, ...rest } = obj;
+            const { name, value, decodedValue, slot, offset, contentSlot, _slots, ...rest } = obj;
+            const accessType = classifyAccess(_slots);
 
             return {
                 ...rest,
                 variableName: name,
                 variableRawValue: value,
-                variableValue: decodedValue
+                variableValue: decodedValue,
+                ...(accessType && { accessType })
             };
         });
         const expandedResult = result.flatMap(obj => {
@@ -89,7 +133,9 @@ function decodeComplexData(shaTraces, contractTree, functionName,functionStorage
                 //durante magari l'estrazioni di una stringa
                 //dove nella shatrace trovo un solo elemento mentre nel funcitonstorage trovo tutte le chiavi complesse che contengono la stringa
                 if (variabilePerSlot) {
+                    touchedSlots.clear();
                     let resultreadComplexData = readComplexData(variabilePerSlot, shatrace, functionStorage, shatracesProcessed, shaTraces)
+                    tagSlots(resultreadComplexData, [...touchedSlots, shatrace.finalKey])
                     if (resultreadComplexData.length != undefined) {
                         resultreadComplexData.forEach((e) => {
                             resultOfPreprocessing.push(e)
@@ -127,6 +173,7 @@ function decodingSimpleStorage(mainContract,functionStorage,shatracesProcessed,c
                 if (e) {
                     const word = functionStorage[e.contentSlot];
                     e.value = isSharedSlot ? extractFromSlot(word, e) : word;
+                    e._slots = [e.contentSlot];
                     resultOfPreprocessing.push(e);
                 }
             });
@@ -157,7 +204,7 @@ function removeStructFormOutput(result){
     let outputResult=[]
     result.forEach((element)=>{
         if(element.type?.includes("struct") && Array.isArray(element.element)){
-            extractElementFromStruct(element.element,element.variableName||"",element.type,outputResult);
+            extractElementFromStruct(element.element,element.variableName||"",element.type,outputResult,element.accessType);
         }else{
             outputResult.push(element);
 
@@ -166,18 +213,22 @@ function removeStructFormOutput(result){
     return outputResult;
 }
 // il nome di ogni riga è il percorso del membro: variabile_membro[_membroAnnidato][_indice]
-function extractElementFromStruct(members,prefix,structType,outputResult){
+function extractElementFromStruct(members,prefix,structType,outputResult,parentAccessType){
     members.forEach((e)=>{
         const variableName=prefix+"_"+e.label;
+        // ogni membro ha il proprio slot; se non è classificabile eredita il tipo di accesso della struct
+        const accessType=(e.contentSlot&&classifyAccess([e.contentSlot]))||parentAccessType;
+        const accessField=accessType?{accessType}:{};
         if(Array.isArray(e.element)){
-            extractElementFromStruct(e.element,variableName,e.type,outputResult);
+            extractElementFromStruct(e.element,variableName,e.type,outputResult,accessType);
         }else if(Array.isArray(e.decodedValue)){
             e.decodedValue.forEach((arrayElement,i)=>{
                 outputResult.push({
                     type:structType+"_"+e.type,
                     variableName:variableName+"_"+i,
                     variableRawValue:Array.isArray(e.value)?e.value[i]:e.value,
-                    variableValue:arrayElement
+                    variableValue:arrayElement,
+                    ...accessField
                 })
             })
         }else{
@@ -185,7 +236,8 @@ function extractElementFromStruct(members,prefix,structType,outputResult){
                 type:structType+"_"+e.type,
                 variableName,
                 variableRawValue:e.value,
-                variableValue:e.decodedValue
+                variableValue:e.decodedValue,
+                ...accessField
             })
         }
     })
