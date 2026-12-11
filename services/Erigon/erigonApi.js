@@ -1,6 +1,6 @@
 
 const {newDecodedInternalTransaction,decodeInternalTransaction}=require("../decodeInternalTransaction")
-const {getEventsFromInternal}=require("../decodingUtils/utils")
+const {getEventsFromInternal, getEventsForCall}=require("../decodingUtils/utils")
 const {optimizedDecodeValues}=require("../optimizedDecodeValues")
 const JSONStream = require("JSONStream");
 const axios = require("axios");
@@ -107,10 +107,7 @@ async function getBlockFromErigon(transactionHash,networkData,fullTrace){
  */
 async function assignEventToInternal(transactionHash, block, internalTxs, networkData, web3, resultEvents) {
     for (const transaction of internalTxs) {
-        let eventFromInternalContract = await getEventsFromInternal(transactionHash, block, transaction.to, networkData, web3);
-        if (eventFromInternalContract.length == 0) {
-            eventFromInternalContract = await getEventsFromInternal(transactionHash, block, transaction.from, networkData, web3);
-        }
+        const eventFromInternalContract = await getEventsForCall(transactionHash, block, transaction, networkData, web3, true);
         eventFromInternalContract.forEach((event)=>{
             resultEvents.push(event)
         })

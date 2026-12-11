@@ -177,19 +177,22 @@ async function getEventFromHardHat(transactionHash,networkData,hardhat,blockNumb
  * @param {*} web3 
  * @returns 
  */
-async function getEventsFromInternal(transactionHash, block, contractAddress, networkData, web3) {
+async function getEventsFromInternal(transactionHash, block, contractAddress, networkData, web3, abiAddress) {
   if (!contractAddress) return [];
   const normalizedAddress = contractAddress.toLowerCase();
-  let proxyInfo = await searchAbi({ contractAddress: normalizedAddress });
+  // abiAddress: contratto da cui prendere l'ABI (es. implementazione di una DELEGATECALL);
+  // i log restano filtrati per contractAddress.
+  const abiLookupAddress = (abiAddress || contractAddress).toLowerCase();
+  let proxyInfo = await searchAbi({ contractAddress: abiLookupAddress });
   if (!proxyInfo) {
-    proxyInfo = await handleAbiFetch(normalizedAddress, networkData.apiKey, networkData.endpoint);
+    proxyInfo = await handleAbiFetch(abiLookupAddress, networkData.apiKey, networkData.endpoint);
   }
 
   let targetAbi = proxyInfo?.abi;
   let implementationAddress = getProxyImplementationAddress(proxyInfo);
 
   if (proxyInfo?.proxy === '1' && !implementationAddress) {
-    const refreshedProxyInfo = await handleAbiFetch(normalizedAddress, networkData.apiKey, networkData.endpoint);
+    const refreshedProxyInfo = await handleAbiFetch(abiLookupAddress, networkData.apiKey, networkData.endpoint);
     implementationAddress = getProxyImplementationAddress(refreshedProxyInfo);
     targetAbi = refreshedProxyInfo?.abi || targetAbi;
   }
@@ -205,6 +208,22 @@ async function getEventsFromInternal(transactionHash, block, contractAddress, ne
   }
 
   return await decodeReceiptEventsForAddress(transactionHash, normalizedAddress, targetAbi, networkData, web3);
+}
+/**
+ * Eventi di una chiamata interna. Per una DELEGATECALL il codice eseguito e' quello di "to",
+ * ma i log risultano emessi da "from" (il proxy): si decodificano i log di "from" con l'ABI di "to".
+ * Altrimenti (o se non esce nulla) si usa "to", poi (se fallbackToFrom) "from".
+ */
+async function getEventsForCall(transactionHash, block, call, networkData, web3, fallbackToFrom = false) {
+    if (call.type === "DELEGATECALL" && call.from && call.to) {
+        const delegated = await getEventsFromInternal(transactionHash, block, call.from, networkData, web3, call.to);
+        if (delegated.length > 0) return delegated;
+    }
+    let events = await getEventsFromInternal(transactionHash, block, call.to, networkData, web3);
+    if (events.length == 0 && fallbackToFrom) {
+        events = await getEventsFromInternal(transactionHash, block, call.from, networkData, web3);
+    }
+    return events;
 }
 /**
  * 
@@ -256,7 +275,7 @@ async function iterateInternalForEvent(transactionHash, block, internalTxs, opti
 
     } else {
         for (const element of internalTxs) {
-            let resultEvents = await getEventsFromInternal(transactionHash, block, option.internalTransaction == 1 ? element["contractAddress"] : element["to"], networkData, web3);
+            let resultEvents = await getEventsForCall(transactionHash, block, element, networkData, web3);
             if (resultEvents.length > 0) {
                 resultEvents.forEach(ele => {
                     eventArray.push(ele);
@@ -278,10 +297,7 @@ async function iterateInternalForEvent(transactionHash, block, internalTxs, opti
  */
 async function assignEventToInternal(transactionHash, block, internalTxs, networkData, web3, resultEvents) {
     for (const transaction of internalTxs) {
-        let eventFromInternalContract = await getEventsFromInternal(transactionHash, block, transaction.to, networkData, web3);
-        if (eventFromInternalContract.length == 0) {
-            eventFromInternalContract = await getEventsFromInternal(transactionHash, block, transaction.from, networkData, web3);
-        }
+        const eventFromInternalContract = await getEventsForCall(transactionHash, block, transaction, networkData, web3, true);
         eventFromInternalContract.forEach((event)=>{
             resultEvents.push(event)
         })
@@ -379,5 +395,6 @@ module.exports={
     getEventFromErigon,
     getEventFromHardHat,
     getEventsFromInternal,
+    getEventsForCall,
 }
 
