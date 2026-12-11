@@ -485,11 +485,8 @@ async function createTransactionLog(
  */
 async function getEventForTransaction(transactionLog, hash, blockNumber, contractAddress, web3, contractTree, option, networkData) {
     if (option.default != 0) {
-        const duplicateEvents=process.env.DUPLICATE_EVENTS=="false";
+        const deduplicateEvents = process.env.DUPLICATE_EVENTS === "false";
         let seenEvent = new Set();
-        if(transactionLog.internalTxs && duplicateEvents){
-            searchEventInInternal(transactionLog.internalTxs,seenEvent);
-        }
         
         if (contractTree && contractTree.contractAbi && Object.keys(contractTree.contractAbi).length !== 0) {
             let publicEvents = await getEvents(hash, blockNumber, contractAddress, web3, contractTree.contractAbi, networkData);
@@ -502,12 +499,14 @@ async function getEventForTransaction(transactionLog, hash, blockNumber, contrac
         }
         //if to get the event from internal transaction
         if (transactionLog.internalTxs && transactionLog.internalTxs.length > 0) {
+            if (deduplicateEvents) {
+                const publicEventSignatures = new Set(seenEvent);
+                collectInternalEventSignatures(transactionLog.internalTxs, publicEventSignatures, seenEvent);
+            }
             let internalEvents = await iterateInternalForEvent(hash, blockNumber, transactionLog.internalTxs, option, networkData, web3);
             internalEvents.forEach((ele) => {
                 if (!seenEvent.has(ele.eventSignature)) {
-                    //The negation of the flag because if we choose to duplicate the event so we se the flag to true in the 
-                    //env when we declare the variable we check if the flag is equal to false( standar case)
-                    if(!duplicateEvents){
+                    if (!deduplicateEvents) {
                         transactionLog.events.push(ele)
                     }
                     seenEvent.add(ele.eventSignature)
@@ -642,14 +641,18 @@ async function getEventForTransaction(transactionLog, hash, blockNumber, contrac
     }
 }
 
-function searchEventInInternal(internals,seenEvent){
-    for(const internal of internals){
-        internal.events?.forEach((event)=>{
-            seenEvent.add(event.eventSignature);
-        })
+function collectInternalEventSignatures(internals, publicEventSignatures, seenEvent) {
+    for (const internal of internals) {
+        if (internal.events) {
+            internal.events = internal.events.filter((event) => {
+                if (publicEventSignatures.has(event.eventSignature)) return false;
+                seenEvent.add(event.eventSignature);
+                return true;
+            });
+        }
 
         if (internal.calls) {
-            searchEventInInternal(internal.calls,seenEvent);
+            collectInternalEventSignatures(internal.calls, publicEventSignatures, seenEvent);
         }
     }
 }

@@ -248,17 +248,38 @@ async function buildTransactionHierarchy(contractAddressesFrom, contractAddresse
     for (const trace of traces) {
         const txHash = trace.transactionHash;
         const publicTransaction = await getEventFromErigon(txHash, networkData);
+        if (!publicTransaction) {
+            console.warn("[Erigon API] Transazione non disponibile, traccia ignorata", {
+                transactionHash: txHash
+            });
+            continue;
+        }
+
         const timestamp = await getBlockFromErigon(trace.blockHash, networkData, true);
-        let contractAddress=publicTransaction.to;
-        if(!publicTransaction.to){
-            let receipt=await getTransactionReceipt(txHash,networkData);
-            contractAddress=receipt.contractAddress;
+        if (!timestamp) {
+            console.warn("[Erigon API] Blocco non disponibile, traccia ignorata", {
+                transactionHash: txHash,
+                blockHash: trace.blockHash
+            });
+            continue;
+        }
+
+        let contractAddress = publicTransaction.to;
+        if (!contractAddress) {
+            const receipt = await getTransactionReceipt(txHash, networkData);
+            contractAddress = receipt?.contractAddress;
+        }
+        if (!contractAddress) {
+            console.warn("[Erigon API] Indirizzo del contratto non disponibile, traccia ignorata", {
+                transactionHash: txHash
+            });
+            continue;
         }
         if (!txMap.has(txHash)) {
             txMap.set(txHash, {
                 hash: txHash,
                 from: publicTransaction.from,
-                to: contractAddress ,
+                to: contractAddress,
                 value: publicTransaction.value,
                 gasUsed: publicTransaction.gas,
                 input: publicTransaction.input,

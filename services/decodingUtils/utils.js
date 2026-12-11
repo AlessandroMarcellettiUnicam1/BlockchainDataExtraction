@@ -4,6 +4,9 @@ const { Web3 } = require('web3');
 const axios = require("axios");
 const {saveAbi}= require("../../databaseStore")
 const hre = require("hardhat");
+const { isDeepStrictEqual } = require("node:util");
+
+const lastTraceByNetwork = new WeakMap();
 /**
  * Decodes the input data of all transactions using the contract ABI.
  *
@@ -33,10 +36,10 @@ function decodeTransactionInputs(tx,contractAbi,web3) {
 //TODO basta che giro per gli address dei contratti una volta sola che tanto con il metodo get event prendo tutti gli eventi generati in quella trasazione
 
 function parseAbiSafely(abi) {
-    if (!abi || abi === "[]" || (typeof abi === "string" && abi.includes("Contract source code not verified"))) return null;
-    if (Array.isArray(abi)) return abi;
+    if (!abi || (typeof abi === "string" && abi.includes("Contract source code not verified"))) return null;
     try {
-        return JSON.parse(abi);
+        const parsedAbi = Array.isArray(abi) ? abi : JSON.parse(abi);
+        return Array.isArray(parsedAbi) && parsedAbi.length > 0 ? parsedAbi : null;
     } catch (err) {
         console.log("ABI parse failed for event decoding: " + err.message);
         return null;
@@ -47,7 +50,11 @@ function normalizeEventValues(values) {
     return Object.fromEntries(
         Object.entries(values || {})
             .filter(([key]) => key !== "__length__" && Number.isNaN(Number(key)))
-            .map(([key, value]) => [key, typeof value === "bigint" ? Number(value) : value])
+            .map(([key, value]) => {
+                if (typeof value !== "bigint") return [key, value];
+                const numericValue = Number(value);
+                return [key, Number.isSafeInteger(numericValue) ? numericValue : value.toString()];
+            })
     );
 }
 
@@ -56,59 +63,188 @@ function getEventSignature(web3, eventAbi) {
     return web3.utils.sha3(signature);
 }
 
-function hasUsableAbiForEvents(abi) {
-    return !!parseAbiSafely(abi);
-}
-
 function getProxyImplementationAddress(contractData) {
-    return (
+    const address = (
         contractData?.proxyImplementation ||
         contractData?.Implementation ||
         contractData?.implementation ||
         ""
     ).toLowerCase();
+    return /^0x[0-9a-f]{40}$/.test(address) && address !== "0x" + "0".repeat(40) ? address : "";
 }
 
-async function decodeReceiptEventsForAddress(transactionHash, contractAddress, abi, networkData, web3) {
-    const targetAbi = parseAbiSafely(abi);
-    if (!targetAbi) return [];
+async function loadEventAbi(address, networkData) {
+    let info = await searchAbi({ contractAddress: address });
+    let abi = parseAbiSafely(info?.abi);
+    let implementation = getProxyImplementationAddress(info);
+    let isProxy = String(info?.proxy) === "1" || !!implementation;
+    if ((!abi || (isProxy && !implementation)) && networkData.endpoint && networkData.apiKey) {
+        try {
+            info = await handleAbiFetch(address, networkData.apiKey, networkData.endpoint);
+            abi = parseAbiSafely(info?.abi) || abi;
+            implementation = getProxyImplementationAddress(info) || implementation;
+            isProxy = isProxy || String(info?.proxy) === "1" || !!implementation;
+        } catch {
+            console.warn(`ABI lookup failed for event decoding at ${address}`);
+        }
+    }
+    return { abi, implementation, isProxy };
+}
 
-    const receiptLogs = await getEventFromErigon(transactionHash, networkData);
+async function fetchEventTrace(transactionHash, networkData) {
+    try {
+        const response = await fetch(networkData.web3Endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ jsonrpc: "2.0", method: "trace_transaction", params: [transactionHash], id: 1 }),
+            signal: AbortSignal.timeout(5000)
+        });
+        if (response.ok) {
+            const { result } = await response.json();
+            if (Array.isArray(result)) return result.filter(({ action, error }) => !error && action?.callType === "delegatecall");
+        }
+    } catch {
+        // Providers without tracing can still use the explorer's proxy metadata.
+    }
+    return [];
+}
+
+function getEventTrace(transactionHash, networkData) {
+    const cached = lastTraceByNetwork.get(networkData);
+    if (cached?.transactionHash === transactionHash) return cached.trace;
+    const trace = fetchEventTrace(transactionHash, networkData);
+    lastTraceByNetwork.set(networkData, { transactionHash, trace });
+    return trace;
+}
+
+async function* resolveEventAbis(transactionHash, contractAddress, networkData) {
+    const emitter = await loadEventAbi(contractAddress, networkData);
+    const loaded = new Map([[contractAddress, emitter]]);
+    const yielded = new Set();
+
+    if (emitter.isProxy) {
+        const trace = await getEventTrace(transactionHash, networkData);
+        const targets = new Set();
+        for (const { action } of trace) {
+            if (action.from?.toLowerCase() === contractAddress && action.to) {
+                targets.add(action.to.toLowerCase());
+            }
+        }
+        for (const target of [...targets].reverse()) {
+            if (loaded.has(target)) continue;
+            const info = await loadEventAbi(target, networkData);
+            loaded.set(target, info);
+            if (info.abi) {
+                yielded.add(target);
+                yield info.abi;
+            }
+        }
+    }
+
+    // Explorer metadata is a fallback when a provider cannot supply the historical trace.
+    const visited = new Set();
+    const abis = [];
+    let address = contractAddress;
+
+    while (address && !visited.has(address)) {
+        visited.add(address);
+        const { abi, implementation } = loaded.get(address) || await loadEventAbi(address, networkData);
+        if (abi && !yielded.has(address)) abis.push(abi);
+        address = implementation;
+    }
+
+    yield* abis.reverse();
+}
+
+function decodeReceiptEvents(receiptLogs, abi, web3, decodedByLogIndex) {
     const eventByTopic = new Map(
-        targetAbi
+        abi
             .filter((item) => item.type === "event" && !item.anonymous)
             .map((eventAbi) => [getEventSignature(web3, eventAbi), eventAbi])
     );
-    const normalizedAddress = contractAddress.toLowerCase();
-    const decodedEvents = [];
 
-    for (const log of receiptLogs || []) {
-        if (log.address?.toLowerCase() !== normalizedAddress) continue;
+    for (const log of receiptLogs) {
+        if (decodedByLogIndex.has(log.logIndex)) continue;
         const topic0 = log.topics?.[0];
         const eventAbi = eventByTopic.get(topic0);
         if (!eventAbi) continue;
         try {
             const decoded = web3.eth.abi.decodeLog(eventAbi.inputs, log.data || "0x", log.topics.slice(1));
-            decodedEvents.push({
+            decodedByLogIndex.set(log.logIndex, {
                 eventName: eventAbi.name,
                 eventValues: normalizeEventValues(decoded),
-                eventFrom: normalizedAddress,
+                eventFrom: log.address.toLowerCase(),
                 eventSignature: web3.utils.hexToNumber(log.logIndex).toString()
             });
         } catch (err) {
             console.log("Receipt event decode failed: " + err.message);
         }
     }
+}
 
-    return decodedEvents;
+async function decodeEventsForAddress(transactionHash, receiptLogs, contractAddress, web3, networkData, contractAbi) {
+    const normalizedAddress = contractAddress.toLowerCase();
+    const matchingLogs = (receiptLogs || []).filter((log) => log.address?.toLowerCase() === normalizedAddress);
+    const decodedByLogIndex = new Map();
+
+    if (contractAbi) decodeReceiptEvents(matchingLogs, contractAbi, web3, decodedByLogIndex);
+    if (decodedByLogIndex.size < matchingLogs.length) {
+        for await (const abi of resolveEventAbis(transactionHash, normalizedAddress, networkData)) {
+            decodeReceiptEvents(matchingLogs, abi, web3, decodedByLogIndex);
+            if (decodedByLogIndex.size === matchingLogs.length) break;
+        }
+    }
+
+    return decodedByLogIndex;
+}
+
+async function getDecodedReceiptEvents(transactionHash, contractAddress, web3, networkData, contractAbi) {
+    const receiptLogs = (await getEventFromErigon(transactionHash, networkData)) || [];
+    const decoded = await decodeEventsForAddress(transactionHash, receiptLogs, contractAddress, web3, networkData, contractAbi);
+    return receiptLogs.flatMap((log) => decoded.has(log.logIndex) ? [decoded.get(log.logIndex)] : []);
+}
+
+function isRawEvent(event) {
+    return event?.eventName === "undefined" && Array.isArray(event.eventValues) && typeof event.eventFrom === "string";
+}
+
+async function repairCachedEvents(transactionHash, events, networkData) {
+    const rawEvents = events?.filter(isRawEvent);
+    if (!rawEvents?.length) return events;
+
+    const web3 = new Web3(networkData.web3Endpoint);
+    const logs = (await getEventFromErigon(transactionHash, networkData)) || [];
+    const byAddress = new Map();
+    for (const address of new Set(rawEvents.map((event) => event.eventFrom.toLowerCase()))) {
+        byAddress.set(address, await decodeEventsForAddress(transactionHash, logs, address, web3, networkData));
+    }
+
+    let changed = false;
+    const claimed = new Set();
+    const repairedEvents = events.map((event) => {
+        if (!isRawEvent(event)) return event;
+        const address = event.eventFrom.toLowerCase();
+        // Legacy placeholders only stored address and topics. Leave ambiguous matches intact.
+        const matches = logs.filter((log) => log.address?.toLowerCase() === address && isDeepStrictEqual(log.topics, event.eventValues));
+        if (matches.length !== 1 || claimed.has(matches[0].logIndex)) return event;
+        const { logIndex } = matches[0];
+        const decoded = byAddress.get(address).get(logIndex);
+        if (!decoded) return event;
+
+        claimed.add(logIndex);
+        changed = true;
+        const { eventName, eventValues, eventFrom } = decoded;
+        return { eventName, eventValues, eventFrom };
+    });
+    return changed ? repairedEvents : events;
 }
 async function getEvents(transactionHash, block, contractAddress, web3, contractAbi, networkData) {
+    const parsedAbi = parseAbiSafely(contractAbi);
     if (networkData?.web3Endpoint) {
-        const decodedReceiptEvents = await decodeReceiptEventsForAddress(transactionHash, contractAddress, contractAbi, networkData, web3);
+        const decodedReceiptEvents = await getDecodedReceiptEvents(transactionHash, contractAddress, web3, networkData, parsedAbi);
         if (decodedReceiptEvents.length > 0) return decodedReceiptEvents;
     }
 
-    const parsedAbi = parseAbiSafely(contractAbi);
     if (!parsedAbi) return [];
 
     let myContract = new web3.eth.Contract(parsedAbi, contractAddress);
@@ -178,33 +314,8 @@ async function getEventFromHardHat(transactionHash,networkData,hardhat,blockNumb
  * @returns 
  */
 async function getEventsFromInternal(transactionHash, block, contractAddress, networkData, web3) {
-  if (!contractAddress) return [];
-  const normalizedAddress = contractAddress.toLowerCase();
-  let proxyInfo = await searchAbi({ contractAddress: normalizedAddress });
-  if (!proxyInfo) {
-    proxyInfo = await handleAbiFetch(normalizedAddress, networkData.apiKey, networkData.endpoint);
-  }
-
-  let targetAbi = proxyInfo?.abi;
-  let implementationAddress = getProxyImplementationAddress(proxyInfo);
-
-  if (proxyInfo?.proxy === '1' && !implementationAddress) {
-    const refreshedProxyInfo = await handleAbiFetch(normalizedAddress, networkData.apiKey, networkData.endpoint);
-    implementationAddress = getProxyImplementationAddress(refreshedProxyInfo);
-    targetAbi = refreshedProxyInfo?.abi || targetAbi;
-  }
-
-  if (proxyInfo?.proxy === '1' && implementationAddress) {
-    let implInfo = await searchAbi({ contractAddress: implementationAddress });
-    if (!implInfo || !hasUsableAbiForEvents(implInfo.abi)) {
-      implInfo = await handleAbiFetch(implementationAddress, networkData.apiKey, networkData.endpoint);
-    }
-    if (hasUsableAbiForEvents(implInfo?.abi)) {
-      targetAbi = implInfo.abi;
-    }
-  }
-
-  return await decodeReceiptEventsForAddress(transactionHash, normalizedAddress, targetAbi, networkData, web3);
+    if (!contractAddress) return [];
+    return getDecodedReceiptEvents(transactionHash, contractAddress, web3, networkData);
 }
 /**
  * 
@@ -379,5 +490,6 @@ module.exports={
     getEventFromErigon,
     getEventFromHardHat,
     getEventsFromInternal,
+    repairCachedEvents,
 }
 

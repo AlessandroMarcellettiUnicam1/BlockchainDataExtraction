@@ -17,6 +17,7 @@ const { fork } = require("child_process");
 
 const {ethers} = require("hardhat");
 const {buildTransactionHierarchy} = require("../Erigon/erigonApi");
+const { repairCachedEvents } = require("../decodingUtils/utils");
 const { convertProcessSignalToExitCode } = require('util');
 const { saveExtractionMetrics, saveCompiledContractData } = require('../../databaseStore');
 
@@ -449,8 +450,22 @@ async function getStorageData(contractTransactions, mainContract, contractTree, 
                 const response = await searchTransaction(query, networkData.networkName);
                 if (response) {
                     console.log(`Transaction already processed: ${tx.hash}`);
+                    const { _id, __v, ...transactionData } = response[0]._doc || response[0];
+                    try {
+                        const originalEvents = transactionData.events;
+                        const events = await repairCachedEvents(query.transactionHash, originalEvents, networkData);
+                        if (events !== originalEvents) {
+                            const collection = mongoose.connection.db.collection(query.contractAddress);
+                            const result = await collection.updateOne(
+                                { ...query, events: originalEvents },
+                                { $set: { events } }
+                            );
+                            if (result.matchedCount) transactionData.events = events;
+                        }
+                    } catch {
+                        console.warn(`Could not refresh undecoded events for ${tx.hash}`);
+                    }
                     if (returnInMemory) {
-                        const { _id, __v, ...transactionData } = response[0]._doc || response[0];
                         extractedResults.push(transactionData);
                     }
                 } else {
