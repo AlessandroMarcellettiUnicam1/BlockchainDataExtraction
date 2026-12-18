@@ -9,6 +9,7 @@ const hre = require("hardhat");
 const InputDataDecoder = require('ethereum-input-data-decoder');
 const axios = require("axios");
 const { decodeInternalTransaction,newDecodedInternalTransaction } = require('../decodeInternalTransaction');
+const { getTransactionReceipt } = require('../Erigon/erigonApi');
 const { optimizedDecodeValues } = require('../optimizedDecodeValues');
 const { saveTransaction } = require("../../databaseStore");
 const traceDebug = require("../debugUtils/traceDebug");
@@ -284,6 +285,19 @@ async function createTransactionLog(
     internalTxs: [],
     events: [],
   };
+  // Stato reale dalla ricevuta: un revert interno puo' essere catturato, quindi
+  // il trace da solo non basta per dire se la transazione e' fallita.
+  try {
+    const receipt = await getTransactionReceipt(tx.hash, networkData);
+    if (receipt && receipt.status != null) {
+      transactionLog.status = parseInt(receipt.status, 16) === 1 ? "Success" : "Reverted";
+    } else {
+      transactionLog.status = "Unknown";
+    }
+  } catch (err) {
+    transactionLog.status = "Unknown";
+    extractionOutcome.warnings.push(`receipt status: ${err.message}`);
+  }
   let storageVal = null;
   let debugResult = null;
   try {
@@ -382,6 +396,11 @@ async function createTransactionLog(
       }
       transactionLog.storageState = storageVal ? storageVal.decodedValues : [];
       transactionLog.internalTxs = storageVal ? storageVal.internalTxs : [];
+      if (transactionLog.status === "Reverted") {
+        const failed = (transactionLog.internalTxs || []).find((t) => t && t.revertReason) ||
+          (transactionLog.internalTxs || []).find((t) => t && t.error);
+        if (failed) transactionLog.revertReason = failed.revertReason || failed.error;
+      }
       let storeAbi = {
         contractName: contractTree?.contractName,
         abi: contractTree?.contractAbi,

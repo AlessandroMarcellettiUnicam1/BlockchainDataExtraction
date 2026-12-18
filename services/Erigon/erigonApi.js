@@ -302,5 +302,6 @@ module.exports={
     assignEventToInternal,
     getEventFromErigon,
     debugTransactionErigonStreaming,
-    buildTransactionHierarchy
+    buildTransactionHierarchy,
+    getTransactionReceipt
 }
