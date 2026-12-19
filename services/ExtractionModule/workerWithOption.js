@@ -147,7 +147,10 @@ function debugTransactionErigonStreaming(transactionHash,erigonUrl ) {
     return new Promise((resolve, reject) => {
         const start = new Date();
         
-        makeRpcCallStreaming(erigonUrl, 'debug_traceTransaction', [transactionHash])
+        makeRpcCallStreaming(erigonUrl, 'debug_traceTransaction', [
+            transactionHash,
+            { enableMemory: true }
+        ])
             .then(stream => {
                 const end = new Date();
                 const requiredTime = parseFloat(((end - start) / 1000).toFixed(2));
@@ -1535,6 +1538,25 @@ function regroupShatrace(finalShaTraces){
       );
 }
 
+function makeIpcSafe(value, visited = new WeakSet()) {
+    if (typeof value === "bigint") return value.toString();
+    if (!value || typeof value !== "object") return value;
+    if (visited.has(value)) return value;
+
+    visited.add(value);
+    if (Array.isArray(value)) {
+        for (let index = 0; index < value.length; index++) {
+            value[index] = makeIpcSafe(value[index], visited);
+        }
+        return value;
+    }
+
+    for (const key of Object.keys(value)) {
+        value[key] = makeIpcSafe(value[key], visited);
+    }
+    return value;
+}
+
 
 // Handle messages from main process
 process.on("message", async (data) => {
@@ -1566,7 +1588,7 @@ process.on("message", async (data) => {
         // Send success message
         process.send({
             status: "done",
-            data: returnInMemory ? extractedLog : null, 
+            data: returnInMemory ? makeIpcSafe(extractedLog) : null,
             metrics: timePerformance
         });
         // Exit successfully

@@ -570,8 +570,13 @@ async function getSimulatedTraceStorageFromErigon(httpStream, networkData, funct
 function debugTraceCallErigonStreaming(params, url) {
     return new Promise((resolve, reject) => {
         const start = new Date();
+        const traceParams = [...params];
+        traceParams[2] = {
+            ...(traceParams[2] || {}),
+            enableMemory: true
+        };
 
-        makeRpcCallStreaming(url, 'debug_traceCall', params)
+        makeRpcCallStreaming(url, 'debug_traceCall', traceParams)
             .then(stream => {
                 const end = new Date();
                 const requiredTime = parseFloat(((end - start) / 1000).toFixed(2));

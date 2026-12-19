@@ -130,7 +130,10 @@ function debugTransactionErigonStreaming(transactionHash,erigonUrl ) {
     return new Promise((resolve, reject) => {
         const start = new Date();
         
-        makeRpcCallStreaming(erigonUrl, 'debug_traceTransaction', [transactionHash])
+        makeRpcCallStreaming(erigonUrl, 'debug_traceTransaction', [
+            transactionHash,
+            { enableMemory: true }
+        ])
             .then(stream => {
                 const end = new Date();
                 const requiredTime = parseFloat(((end - start) / 1000).toFixed(2));
@@ -198,53 +201,96 @@ function makeRpcCallStreaming(url, method, params) {
  * transazione padre -> tutte le sue chiamate interne
  */
 async function buildTransactionHierarchy(contractAddressesFrom, contractAddressesTo, fromBlock, toBlock, networkData) {
-    let traces = [];
-    let currentFromBlock = fromBlock;
-    while(currentFromBlock <= toBlock){
-        try{
-            const rpcUrl = networkData.web3Endpoint;
-            const payload = {
-                jsonrpc: "2.0",
-                method: "trace_filter",
-                params: [{
-                    fromBlock: "0x" + parseInt(fromBlock).toString(16),
-                    toBlock: "0x" + parseInt(toBlock).toString(16),
-                    fromAddress: contractAddressesFrom,
-                    toAddress: contractAddressesTo
-                }
-                ],
-                after: 1000,
-                count: 100,
-                id: 1
-            };
-            const response = await axios.post(rpcUrl, payload, {
-                headers: { "Content-Type": "application/json" }
-            });
-            
-            traces = response.data.result || [];
+    const rpcUrl = networkData.web3Endpoint;
+    const firstBlock = Number.parseInt(fromBlock);
+    const lastBlock = Number.parseInt(toBlock);
+    const fromAddresses = Array.isArray(contractAddressesFrom)
+        ? contractAddressesFrom.filter(Boolean)
+        : [];
+    const toAddresses = Array.isArray(contractAddressesTo)
+        ? contractAddressesTo.filter(Boolean)
+        : [];
 
-            if (traces.length === 0) {
-                console.log(`[Erigon API] Nessuna traccia disponibile (o blocco in fase di indicizzazione) per i blocchi ${fromBlock}-${toBlock}`);
-                return []; 
+    if (!Number.isSafeInteger(firstBlock) || !Number.isSafeInteger(lastBlock) || firstBlock > lastBlock) {
+        throw new Error(`Intervallo blocchi non valido: ${fromBlock}-${toBlock}`);
+    }
+    if (fromAddresses.length === 0 && toAddresses.length === 0) {
+        throw new Error("trace_filter richiede almeno un indirizzo from o to");
+    }
+
+    // Keep each RPC response bounded. Erigon 3.8 streams an unbounded
+    // trace_filter result, which can otherwise grow to hundreds of MB.
+    const pageSize = 1000;
+    const blockChunkSize = 10000;
+    const traceByTransactionHash = new Map();
+
+    for (let chunkStart = firstBlock; chunkStart <= lastBlock; chunkStart += blockChunkSize) {
+        const chunkEnd = Math.min(chunkStart + blockChunkSize - 1, lastBlock);
+        let after = 0;
+
+        while (true) {
+            const filter = {
+                fromBlock: "0x" + chunkStart.toString(16),
+                toBlock: "0x" + chunkEnd.toString(16),
+                after,
+                count: pageSize
+            };
+
+            if (fromAddresses.length > 0) filter.fromAddress = fromAddresses;
+            if (toAddresses.length > 0) filter.toAddress = toAddresses;
+            if (fromAddresses.length > 0 && toAddresses.length > 0) filter.mode = "union";
+
+            try {
+                const response = await axios.post(rpcUrl, {
+                    jsonrpc: "2.0",
+                    method: "trace_filter",
+                    params: [filter],
+                    id: 1
+                }, {
+                    headers: { "Content-Type": "application/json" },
+                    timeout: 300000
+                });
+
+                if (response.data.error) {
+                    throw new Error(response.data.error.message || "Errore RPC trace_filter");
+                }
+
+                const tracePage = response.data.result || [];
+                for (const trace of tracePage) {
+                    if (trace.transactionHash && !traceByTransactionHash.has(trace.transactionHash)) {
+                        traceByTransactionHash.set(trace.transactionHash, {
+                            transactionHash: trace.transactionHash,
+                            blockHash: trace.blockHash
+                        });
+                    }
+                }
+
+                console.log(
+                    `[Erigon API] trace_filter blocchi ${chunkStart}-${chunkEnd}, ` +
+                    `offset ${after}: ${tracePage.length} trace, ` +
+                    `${traceByTransactionHash.size} transazioni uniche`
+                );
+
+                if (tracePage.length < pageSize) break;
+                after += tracePage.length;
+            } catch (err) {
+                console.error(
+                    `[Erigon API] trace_filter fallito sui blocchi ${chunkStart}-${chunkEnd}, offset ${after}:`,
+                    err.message
+                );
+                throw err;
             }
-            // Find the block number of the last trace
-            const lastTrace = traces[traces.length - 1];
-            const lastBlockNumber = parseInt(lastTrace.blockNumber, 16);
-            
-            // If we've reached or passed the toBlock, we're done
-            if (lastBlockNumber >= toBlock) {
-                console.log(`Reached target block ${toBlock}. Ending stream.`);
-                break;
-            }
-            
-            // Move to the next block
-            currentFromBlock = lastBlockNumber + 1;
-        } catch(err){
-            console.error("debugInteralTransaction error:", err.message);
-            throw err;
         }
     }
+
+    const traces = Array.from(traceByTransactionHash.values());
+    if (traces.length === 0) {
+        console.log(`[Erigon API] Nessuna traccia disponibile per i blocchi ${fromBlock}-${toBlock}`);
+        return [];
+    }
+
     const txMap = new Map();
+    const blockCache = new Map();
     for (const trace of traces) {
         const txHash = trace.transactionHash;
         const publicTransaction = await getEventFromErigon(txHash, networkData);
@@ -255,7 +301,10 @@ async function buildTransactionHierarchy(contractAddressesFrom, contractAddresse
             continue;
         }
 
-        const timestamp = await getBlockFromErigon(trace.blockHash, networkData, true);
+        if (!blockCache.has(trace.blockHash)) {
+            blockCache.set(trace.blockHash, await getBlockFromErigon(trace.blockHash, networkData, false));
+        }
+        const timestamp = blockCache.get(trace.blockHash);
         if (!timestamp) {
             console.warn("[Erigon API] Blocco non disponibile, traccia ignorata", {
                 transactionHash: txHash,

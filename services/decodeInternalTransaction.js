@@ -508,6 +508,10 @@ async function decodeInternalTransaction(internalCalls, smartContract, web3, net
         for (const element of internalCalls) {
             element.events=[];
             const addressTo = element.to;
+            if (!addressTo) {
+                console.warn(`Skipping internal ${element.type || "call"} without destination address`);
+                continue;
+            }
             const query = { contractAddress: addressTo.toLowerCase() };
             const timeBeforeSearchAbi = Date.now();
             const response = await searchAbi(query);
@@ -552,6 +556,17 @@ async function decodeInternalRecursive(internalCalls, smartContract, networkData
         addMetric(metrics, "number_internalTxsVisited", 1);
         element.events=[];
         const addressTo = element.to;
+        if (!addressTo) {
+            element.callId = callId + "_" + idDepth;
+            element.depth = depth;
+            idDepth++;
+
+            if (element.calls && element.calls.length > 0) {
+                await decodeInternalRecursive(element.calls, smartContract, networkData,
+                    web3, depth + 1, element.callId, transactionHash, blockNumber, seenEvent, simulation, metrics);
+            }
+            continue;
+        }
         const query = { contractAddress: addressTo.toLowerCase() };
         
         element.callId = callId + "_" + idDepth;
