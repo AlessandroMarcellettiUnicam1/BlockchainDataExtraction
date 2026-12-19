@@ -12,3 +12,5 @@ temporaryTrials/*.json
 *.csv
 .idea/
 *.ts
+debugOutput/
+extractionReports/

@@ -33,9 +33,11 @@ async function saveTransaction(data, contractAddress) {
         
         const newTransaction = new TransactionModel(data);
         await newTransaction.save()
+        return { saved: true };
 
     } catch (err) {
         console.error('Error saving data: ', err);
+        return { saved: false, error: err.message };
     }
 }
 async function saveExtractionLog(userLog) {

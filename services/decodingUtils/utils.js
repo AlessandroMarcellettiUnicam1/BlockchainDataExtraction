@@ -318,6 +318,23 @@ async function getEventsFromInternal(transactionHash, block, contractAddress, ne
     return getDecodedReceiptEvents(transactionHash, contractAddress, web3, networkData);
 }
 /**
+ * Eventi di una chiamata interna. Per una DELEGATECALL il codice eseguito e' quello di "to",
+ * ma i log risultano emessi da "from" (il proxy): si decodificano i log di "from"
+ * (getEventsFromInternal risolve le ABI dei delegatecall via trace_transaction).
+ * Altrimenti (o se non esce nulla) si usa "to", poi (se fallbackToFrom) "from".
+ */
+async function getEventsForCall(transactionHash, block, call, networkData, web3, fallbackToFrom = false) {
+    if (call.type === "DELEGATECALL" && call.from && call.to) {
+        const delegated = await getEventsFromInternal(transactionHash, block, call.from, networkData, web3);
+        if (delegated.length > 0) return delegated;
+    }
+    let events = await getEventsFromInternal(transactionHash, block, call.to, networkData, web3);
+    if (events.length == 0 && fallbackToFrom) {
+        events = await getEventsFromInternal(transactionHash, block, call.from, networkData, web3);
+    }
+    return events;
+}
+/**
  * 
  * @param {*} addressTo 
  * @param {*} apiKey 
@@ -367,7 +384,7 @@ async function iterateInternalForEvent(transactionHash, block, internalTxs, opti
 
     } else {
         for (const element of internalTxs) {
-            let resultEvents = await getEventsFromInternal(transactionHash, block, option.internalTransaction == 1 ? element["contractAddress"] : element["to"], networkData, web3);
+            let resultEvents = await getEventsForCall(transactionHash, block, element, networkData, web3);
             if (resultEvents.length > 0) {
                 resultEvents.forEach(ele => {
                     eventArray.push(ele);
@@ -389,10 +406,7 @@ async function iterateInternalForEvent(transactionHash, block, internalTxs, opti
  */
 async function assignEventToInternal(transactionHash, block, internalTxs, networkData, web3, resultEvents) {
     for (const transaction of internalTxs) {
-        let eventFromInternalContract = await getEventsFromInternal(transactionHash, block, transaction.to, networkData, web3);
-        if (eventFromInternalContract.length == 0) {
-            eventFromInternalContract = await getEventsFromInternal(transactionHash, block, transaction.from, networkData, web3);
-        }
+        const eventFromInternalContract = await getEventsForCall(transactionHash, block, transaction, networkData, web3, true);
         eventFromInternalContract.forEach((event)=>{
             resultEvents.push(event)
         })
@@ -491,5 +505,6 @@ module.exports={
     getEventFromHardHat,
     getEventsFromInternal,
     repairCachedEvents,
+    getEventsForCall,
 }
 

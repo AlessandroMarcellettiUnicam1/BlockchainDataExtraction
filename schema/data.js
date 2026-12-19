@@ -10,7 +10,8 @@ const storageStateSchema = new mongoose.Schema({
     variableName: {type: String},
     type: {type: String},
     variableValue: {type: String},
-    variableRawValue: {type: String}
+    variableRawValue: {type: String},
+    accessType: {type: String, enum: ["read", "write", "readwrite"]} // SLOAD / SSTORE / entrambi
 }, { _id : false });
 
 const eventSchema = new mongoose.Schema({
@@ -38,6 +39,8 @@ const internalTxSchema = new mongoose.Schema({
     depth: {type: Number, required: false},
     activity: {type: String, required: false},
     contractCalledName: {type: String, required: false},
+    error: {type: String, required: false}, // es. "execution reverted" (callTracer)
+    revertReason: {type: String, required: false},
     input: {type: String, required: false}, // Raw input data
     storageState:[
         storageStateSchema
@@ -70,7 +73,8 @@ const transactionSchema = new mongoose.Schema({
     events: [
         eventSchema
     ],
-    status: { type: String, default: "Success"}
+    status: { type: String, default: "Success"}, // "Success" | "Reverted" | "Unknown" (dalla ricevuta)
+    revertReason: { type: String, required: false}
 }, { versionKey: false });
 
 const filterExtractionSchema = new mongoose.Schema({
