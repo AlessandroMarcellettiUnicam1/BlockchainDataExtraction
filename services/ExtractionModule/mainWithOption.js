@@ -5,6 +5,8 @@ const axios = require("axios");
 let contractAbi = {};
 const { getCompiledData, getContractCodeEtherscan } = require ('../contractUtils/utils')
 const hre = require("hardhat");
+const traceDebug = require("../debugUtils/traceDebug");
+const extractionReport = require("./extractionReport");
 
 const {searchTransaction,searchAbi}= require("../../query/query")
 const { saveExtractionLog} = require("../../databaseStore");
@@ -43,6 +45,8 @@ async function getAllTransactions(oldParams, newParams, returnInMemory = false) 
         endpoint:"",
         networkName:network
     };
+    const report = extractionReport.createReport(network);
+    let extractionError = null;
     try{
         switch (network) {
         case "Mainnet":
@@ -127,7 +131,7 @@ async function getAllTransactions(oldParams, newParams, returnInMemory = false) 
                         const singleTxPerformance = {};
                         contractTree = await getContractTree(null, targetAbiAddress, networkData.endpoint, networkData.apiKey, queryResult, singleTxPerformance);
                         let temp = [tx];
-                        let storageData = await getStorageData(temp, queryResult.contractName, contractTree, tx.to, newParams.filters, newParams.smartContract, newParams.option, networkData, newParams.contractAddressesTo, returnInMemory, singleTxPerformance);
+                        let storageData = await getStorageData(temp, queryResult.contractName, contractTree, tx.to, newParams.filters, newParams.smartContract, newParams.option, networkData, newParams.contractAddressesTo, returnInMemory, singleTxPerformance, report);
                         console.log(`Storage Data: ${storageData}`)
                         if (returnInMemory && storageData) memoryLogs = memoryLogs.concat(storageData);
                     }
@@ -135,6 +139,8 @@ async function getAllTransactions(oldParams, newParams, returnInMemory = false) 
                     // Se l'errore è "No contract found", viene catturato qui!
                     // Stampiamo un avviso giallo, ma il programma NON crasha.
                     console.warn(`[Warning] Impossibile estrarre la TX ${tx.hash}: ${innerError.message}. Passo alla successiva.`);
+                    // getStorageData gestisce da sé i propri errori: qui arrivano quelli precedenti
+                    extractionReport.addTransaction(report, tx, extractionReport.STATUS.FAILED, null, [innerError.message]);
                     
                     continue; 
                 }
@@ -146,7 +152,7 @@ async function getAllTransactions(oldParams, newParams, returnInMemory = false) 
             contractTree = await getContractTree(oldParams.smartContract, oldParams.implementationContractAddress, networkData.endpoint, networkData.apiKey, queryResult, singleTxPerformance);
             const transactionList = await getTransactionFromContract(networkData, oldParams.contractAddress, oldParams.fromBlock, oldParams.toBlock);
             
-            let storageData = await getStorageData(transactionList, oldParams.contractName, contractTree, oldParams.contractAddress, oldParams.filters, oldParams.smartContract, oldParams.option, networkData,null, returnInMemory, singleTxPerformance);
+            let storageData = await getStorageData(transactionList, oldParams.contractName, contractTree, oldParams.contractAddress, oldParams.filters, oldParams.smartContract, oldParams.option, networkData,null, returnInMemory, singleTxPerformance, report);
             
             if (storageData && storageData.length > 0) {
                 memoryLogs = storageData;
@@ -173,8 +179,10 @@ async function getAllTransactions(oldParams, newParams, returnInMemory = false) 
         // })
     } catch (err) {
         console.error(err)
+        extractionError = err;
         throw err;
     }finally{
+        extractionReport.saveReport(report, extractionError);
         await cleanupResources();
     }
 }
@@ -431,7 +439,7 @@ function applyFilters(contractTransactions, filters) {
  * @param {*} networkData 
  * @returns 
  */
-async function getStorageData(contractTransactions, mainContract, contractTree, contractAddress, filters, smartContract,option,networkData,addressRange,returnInMemory = false, singleTxPerformance = {}) {
+async function getStorageData(contractTransactions, mainContract, contractTree, contractAddress, filters, smartContract,option,networkData,addressRange,returnInMemory = false, singleTxPerformance = {}, report) {
     let transactionsFiltered=null;
     let extractedResults = [];
     try{
@@ -447,7 +455,8 @@ async function getStorageData(contractTransactions, mainContract, contractTree, 
                     transactionHash: tx.hash.toLowerCase(),
                     contractAddress: contractAddress.toLowerCase()
                 };
-                const response = await searchTransaction(query, networkData.networkName);
+                // in debug la transazione va riestratta anche se è già nel database
+                const response = traceDebug.enabled ? null : await searchTransaction(query, networkData.networkName);
                 if (response) {
                     console.log(`Transaction already processed: ${tx.hash}`);
                     const { _id, __v, ...transactionData } = response[0]._doc || response[0];
@@ -465,6 +474,7 @@ async function getStorageData(contractTransactions, mainContract, contractTree, 
                     } catch {
                         console.warn(`Could not refresh undecoded events for ${tx.hash}`);
                     }
+                    extractionReport.addTransaction(report, tx, extractionReport.STATUS.ALREADY_SAVED, query.contractAddress);
                     if (returnInMemory) {
                         extractedResults.push(transactionData);
                     }
@@ -472,6 +482,7 @@ async function getStorageData(contractTransactions, mainContract, contractTree, 
                     const tStartWorker = performance.now();
                     const workerData = await runWorkerForTx(tx, mainContract, contractTree, contractAddress, smartContract, option, networkData, addressRange, returnInMemory);
                     const timeWorker = parseFloat((performance.now() - tStartWorker).toFixed(3));
+                    extractionReport.addWorkerResult(report, tx, workerData?.report);
                     // salvo metriche 
                     if (workerData && workerData.metrics) {
 
@@ -495,6 +506,7 @@ async function getStorageData(contractTransactions, mainContract, contractTree, 
 
             }catch (e){
                 console.log("errore nel worker",e)
+                extractionReport.addTransaction(report, tx, extractionReport.STATUS.FAILED, null, [e.message]);
             }
         }
        
@@ -542,7 +554,7 @@ function runWorkerForTx(tx, mainContract, contractTree, contractAddress, smartCo
             if (msg === "done") {
                 resolve(); 
             } else if (msg && msg.status === "done") {
-                resolve({ data: msg.data, metrics: msg.metrics });
+                resolve({ data: msg.data, metrics: msg.metrics, report: msg.report });
             } else if (msg.error) {
                 reject(new Error(msg.error));
             }

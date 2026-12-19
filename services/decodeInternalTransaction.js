@@ -2,7 +2,7 @@ const axios = require("axios");
 const { searchAbi } = require("../query/query");
 const { saveAbi } = require("../databaseStore");
 const { connectDB } = require("../config/db");
-const { getEventsFromInternal }= require("./decodingUtils/utils")
+const { getEventsFromInternal, getEventsForCall }= require("./decodingUtils/utils")
 const InputDataDecoder = require("ethereum-input-data-decoder");
 
 function ensureHexPrefix(value) {
@@ -519,7 +519,7 @@ async function decodeInternalTransaction(internalCalls, smartContract, web3, net
                 await handleAbiFromDb(element, response, web3, metrics);
             }
             const timeBeforeInternalEvents = Date.now();
-            let eventsOfTheInternal=await getEventsFromInternal(transactionHash,blockNumber,addressTo,networkData,web3);
+            let eventsOfTheInternal=await getEventsForCall(transactionHash,blockNumber,element,networkData,web3);
             addMetric(metrics, "time_getEventsInternal", Date.now() - timeBeforeInternalEvents);
             eventsOfTheInternal.forEach((event)=>{
                 if (!seenEvent.has(event.eventSignature)) {
@@ -574,10 +574,7 @@ async function decodeInternalRecursive(internalCalls, smartContract, networkData
 
         if (!simulation) {
             const timeBeforeInternalEvents = Date.now();
-            let eventInternal=await getEventsFromInternal(transactionHash,blockNumber,addressTo,networkData,web3);
-            if(eventInternal.length==0){
-                eventInternal=await getEventsFromInternal(transactionHash,blockNumber,element.from,networkData,web3);
-            }
+            let eventInternal=await getEventsForCall(transactionHash,blockNumber,element,networkData,web3,true);
             addMetric(metrics, "time_getEventsInternal", Date.now() - timeBeforeInternalEvents);
             eventInternal.forEach((event)=>{
                 if (!seenEvent.has(event.eventSignature)) {
@@ -628,7 +625,7 @@ async function debugInternalTransaction(transactionHash, web3Endpoint, metrics) 
         });
         addMetric(metrics, "time_debugInternalCallTracer", Date.now() - timeBeforeCallTracer);
         
-        return response.data.result.calls;
+        return response.data.result.calls || [];
     } catch (err) {
         console.error("debugInternalTransaction error:", err.message);
         throw err;
