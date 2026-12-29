@@ -2,7 +2,7 @@ const axios = require("axios");
 const { searchAbi } = require("../query/query");
 const { saveAbi } = require("../databaseStore");
 const { connectDB } = require("../config/db");
-const { getEventsFromInternal, getEventsForCall }= require("./decodingUtils/utils")
+const { getEventsForCall, parseAbiSafely } = require("./decodingUtils/utils");
 const InputDataDecoder = require("ethereum-input-data-decoder");
 
 function ensureHexPrefix(value) {
@@ -20,13 +20,7 @@ function addMetric(metrics, key, value) {
  * @param {*} web3 
  */
 async function handleUnverifiedContract(element, web3, metrics) {
-    if (!element.input) {
-        if(element.inputsCall.slice(0,2)=="0x"){
-            element.input=element.inputsCall;
-        }else{
-            element.input = ensureHexPrefix(element.inputsCall);
-        }
-    }
+    if (!element.input) element.input = ensureHexPrefix(element.inputsCall);
     
     if (element.input === "0x") {
         element.activity = "transfer";
@@ -38,6 +32,7 @@ async function handleUnverifiedContract(element, web3, metrics) {
         }
     }
     
+    if (!element.inputs?.length) element.inputsCall = element.input;
     delete element.input;
 }
 
@@ -137,20 +132,13 @@ async function tryMethodSignature(element, web3, metrics) {
  * @param {*} contractName 
  */
 function decodeInputs(element, abi, web3, contractName) {
-    if (!Array.isArray(abi) || abi.length === 0) {
-        console.warn("decodeInputs: ABI is empty or invalid, skipping input decoding", {
-            contractName,
-            abiIsArray: Array.isArray(abi),
-        });
-        return;
-    }
     const decoder = new InputDataDecoder(abi);
     const inputData = element.input?element.input:element.inputsCall;
     const tempResult = decoder.decodeData(inputData);
 
     // Convert gas values if needed
-    if (isNaN(Number(element.gas))) {
-        element.gas = ToNumber(element.gas);
+    if (element.gas != null && isNaN(Number(element.gas))) {
+        element.gas = web3.utils.hexToNumber(element.gas);
     }
     if (element.gasUsed && isNaN(Number(element.gasUsed))) {
         element.gasUsed = web3.utils.hexToNumber(element.gasUsed);
@@ -160,8 +148,9 @@ function decodeInputs(element, abi, web3, contractName) {
     element.contractCalledName = contractName;
     element.inputs = tempResult.inputs.map((input, i) => {
         let value = input;
-        if (input._isBigNumber) {
-            value = Number(web3.utils.hexToNumber(input._hex));
+        if (input?._isBigNumber) {
+            const number = web3.utils.hexToNumber(input._hex);
+            value = typeof number === "bigint" ? number.toString() : number;
         }
         return {
             name: tempResult.names[i],
@@ -171,325 +160,90 @@ function decodeInputs(element, abi, web3, contractName) {
     });
 }
 
-/**
- * 
- * @param {*} element 
- * @param {*} response 
- * @param {*} web3 
- * @returns 
- */
-async function handleAbiFromDb(element, response, web3, metrics) {
-    if(!element.input && element.inputsCall){
-        element.inputsCall = ensureHexPrefix(element.inputsCall);
+async function decodeWithAbi(element, contract, web3, metrics) {
+    if (!element.input) element.inputsCall = ensureHexPrefix(element.inputsCall);
+    if (contract?.abi) {
+        const start = Date.now();
+        decodeInputs(element, contract.abi, web3, contract.contractName);
+        addMetric(metrics, "time_decodeInputsInternal", Date.now() - start);
     }
-    if (response.abi.includes("Contract source code not verified")) {
+    if (!element.activity) {
         await handleUnverifiedContract(element, web3, metrics);
-        return;
-    }
-    //i read From the contract in the db if this is a proxy contract if yes I ge the api of the implemetation
-    if(response.proxy=='1' && response.proxyImplementation!=''){
-        const query = { contractAddress: response.proxyImplementation.toLowerCase() };
-        const timeBeforeProxySearchAbi = Date.now();
-        const implementationResponse = await searchAbi(query);
-        addMetric(metrics, "time_searchAbiInternal", Date.now() - timeBeforeProxySearchAbi);
-        if(implementationResponse && !implementationResponse.abi.includes("Contract source code not verified")){
-            const abiFromDb = JSON.parse(implementationResponse.abi);
-            const timeBeforeDecodeInputs = Date.now();
-            decodeInputs(element, abiFromDb, web3, implementationResponse.contractName);
-            addMetric(metrics, "time_decodeInputsInternal", Date.now() - timeBeforeDecodeInputs);
-            if (!element.activity || element.activity == null) {
-                await tryMethodSignature(element, web3, metrics);
-            }
-        }
-    }else{
-        const abiFromDb = JSON.parse(response.abi);
-        const timeBeforeDecodeInputs = Date.now();
-        decodeInputs(element, abiFromDb, web3, response.contractName);
-        addMetric(metrics, "time_decodeInputsInternal", Date.now() - timeBeforeDecodeInputs);
-        if(!element.activity || element.activity==null){
-            await tryMethodSignature(element, web3, metrics);
-        }
-        if (!element.activity) {
-            await handleUnverifiedContract(element, web3, metrics);
-        }
     }
 }
 
-/**
- * 
- * @param {*} element 
- * @param {*} addressTo 
- * @param {*} apiKey 
- * @param {*} endpoint 
- * @param {*} web3 
- */
-async function handleAbiFetch(element, addressTo, apiKey, endpoint, web3, metrics) {
-    let success = false;
-    if(!element.input && element.inputsCall){
-        element.inputsCall = ensureHexPrefix(element.inputsCall);
+async function handleAbiFromDb(element, response, web3, metrics) {
+    let contract = response;
+    if (String(response.proxy) === "1" && response.proxyImplementation) {
+        const start = Date.now();
+        contract = await searchAbi({ contractAddress: response.proxyImplementation.toLowerCase() });
+        addMetric(metrics, "time_searchAbiInternal", Date.now() - start);
     }
-    await new Promise((resolve) => setTimeout(resolve, 5000));
+    await decodeWithAbi(element, {
+        abi: parseAbiSafely(contract?.abi),
+        contractName: contract?.contractName
+    }, web3, metrics);
+}
 
-    try {
-        const timeBeforeFetchAbi = Date.now();
-        const callForAbi = await axios.get(
-            `${endpoint}&module=contract&action=getsourcecode&address=${addressTo}&apikey=${apiKey}`
-        );
-        addMetric(metrics, "time_fetchAbiInternal", Date.now() - timeBeforeFetchAbi);
-        const proxyImplementation = '';
-        const storeAbi = {
-            contractName: callForAbi.data.result[0].ContractName,
-            abi: callForAbi.data.result[0].ABI,
-            proxy: callForAbi.data.result[0].Proxy,
-            proxyImplementation: proxyImplementation,
-            sourceCode:callForAbi.data.result[0].SourceCode,
-            contractAddress: addressTo,
-            compilerVersion:callForAbi.data.result[0].CompilerVersion,
-        };
-       
-        
-        // Handle proxy contracts using DELEGATECALL pattern
-        if (callForAbi.data.result[0].Proxy === '1') {
-            const nextElement = element.possibleImplementation;
-            
-            let input=element.input?element.input:element.inputsCall;
-            if (nextElement && 
-                nextElement.type === "DELEGATECALL" && 
-                nextElement.from === element.to && 
-                nextElement.input === input) {
-                    
-                const timeBeforeFetchProxyAbi = Date.now();
-                const anotherCallForAbi = await axios.get(
-                    `${endpoint}&module=contract&action=getsourcecode&address=${nextElement.to}&apikey=${apiKey}`
-                );
-                addMetric(metrics, "time_fetchAbiInternal", Date.now() - timeBeforeFetchProxyAbi);
-                
-                const implementationAbi = {
-                    contractName: anotherCallForAbi.data.result[0].ContractName,
-                    abi: anotherCallForAbi.data.result[0].ABI,
-                    proxy: anotherCallForAbi.data.result[0].Proxy,
-                    proxyImplementation: '',
-                    sourceCode:anotherCallForAbi.data.result[0].SourceCode,
-                    contractAddress: nextElement.to,
-                    compilerVersion:anotherCallForAbi.data.result[0].CompilerVersion
-                };
-                
-                if (!anotherCallForAbi.data.result[0].ABI.includes("Contract source code not verified")) {
-                    const timeBeforeDecodeInputs = Date.now();
-                    decodeInputs(element, anotherCallForAbi.data.result[0].ABI, web3, anotherCallForAbi.data.result[0].ContractName);
-                    addMetric(metrics, "time_decodeInputsInternal", Date.now() - timeBeforeDecodeInputs);
-                    
-                    if (!element.activity && element.activity==null) {
-                        await tryMethodSignature(element, web3, metrics);
-                    } else {
-                        storeAbi.proxyImplementation = nextElement.to;
-                        await saveAbi(implementationAbi);
-                    }
-                } else {
-                    await handleUnverifiedContract(element, web3, metrics);
-                }
-            }else{
-                if (!callForAbi.data.result[0].ABI.includes("Contract source code not verified")) {
-                    const timeBeforeDecodeInputs = Date.now();
-                    decodeInputs(element, callForAbi.data.result[0].ABI, web3, callForAbi.data.result[0].ContractName);
-                    addMetric(metrics, "time_decodeInputsInternal", Date.now() - timeBeforeDecodeInputs);
-                    
-                    if (!element.activity && element.activity==null) {
-                        await tryMethodSignature(element, web3, metrics);
-                    }
-                    // Note: no implementationAbi available in this branch; storeAbi is saved below
-                } else {
-                    await handleUnverifiedContract(element, web3, metrics);
-                }
-            }
-            
-            await saveAbi(storeAbi);
-            success = true;
-        } else if (!callForAbi.data.message.includes("NOTOK")) {
-            // Regular contract
-            
-            if (!callForAbi.data.result[0].ABI.includes("Contract source code not verified")) {
-                const timeBeforeDecodeInputs = Date.now();
-                decodeInputs(element, callForAbi.data.result[0].ABI, web3, callForAbi.data.result[0].ContractName);
-                addMetric(metrics, "time_decodeInputsInternal", Date.now() - timeBeforeDecodeInputs);
-                if (!element.activity && element.activity==null) {
-                    await tryMethodSignature(element, web3, metrics);
-                } else {
-                    await saveAbi(storeAbi);
-                }
-            } else {
-                await handleUnverifiedContract(element, web3, metrics);
-            }
-            
-            success = true;
+async function fetchContract(address, apiKey, endpoint, metrics) {
+    const start = Date.now();
+    const { data } = await axios.get(
+        `${endpoint}&module=contract&action=getsourcecode&address=${address}&apikey=${apiKey}`
+    );
+    addMetric(metrics, "time_fetchAbiInternal", Date.now() - start);
+    if (data.status === "0" || data.message?.includes("NOTOK")) return null;
+
+    const result = Array.isArray(data.result) ? data.result[0] : null;
+    return {
+        contractAddress: address.toLowerCase(),
+        contractName: result?.ContractName,
+        abi: parseAbiSafely(result?.ABI),
+        proxy: result?.Proxy,
+        proxyImplementation: "",
+        sourceCode: result?.SourceCode,
+        compilerVersion: result?.CompilerVersion
+    };
+}
+
+async function fetchAndDecodeAbi(element, addressTo, apiKey, endpoint, web3, metrics, isErigon) {
+    // A persistent explorer error must not stall every subsequent internal call.
+    const maxAttempts = isErigon ? 3 : 1;
+    let contract;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const start = Date.now();
+        await new Promise(resolve => setTimeout(resolve, 5000));
+        addMetric(metrics, "time_fetchAbiDelayInternal", Date.now() - start);
+        contract = await fetchContract(addressTo, apiKey, endpoint, metrics);
+        if (contract) break;
+    }
+    if (!contract) {
+        console.warn("Explorer ABI lookup failed for", addressTo);
+        return handleUnverifiedContract(element, web3, metrics);
+    }
+
+    const next = isErigon ? element.calls?.[0] : element.possibleImplementation;
+    const input = element.input || ensureHexPrefix(element.inputsCall);
+    let target = contract;
+    if (String(contract.proxy) === "1" && next?.type === "DELEGATECALL" && next.to &&
+        next.from === element.to && next.input === input) {
+        target = await fetchContract(next.to, apiKey, endpoint, metrics);
+        if (target?.abi) {
+            contract.proxyImplementation = target.contractAddress;
+            await saveAbi({ ...target });
         }
+    }
+
+    // Cache the contract even when this particular selector is missing.
+    // saveAbi serializes its argument in place, so keep the decoder's array separate.
+    if (contract.abi) await saveAbi({ ...contract });
+    await decodeWithAbi(element, target, web3, metrics);
+}
+
+async function handleAbiFetch(element, addressTo, apiKey, endpoint, web3, metrics) {
+    try {
+        await fetchAndDecodeAbi(element, addressTo, apiKey, endpoint, web3, metrics, false);
     } catch (err) {
         console.log("handleAbiFetch error for address", addressTo, ":", err.message);
-    }
-}
-/**
- * 
- * @param {*} element 
- * @param {*} response 
- * @param {*} web3 
- * @returns 
- */
-async function handleAbiFromDbErigon(element, response, web3, metrics) {
-    if (response.abi.includes("Contract source code not verified")) {
-        await handleUnverifiedContract(element, web3, metrics);
-        return;
-    }
-    if (response.proxy === '1' && response.proxyImplementation!='') {
-        let query = { contractAddress: response.proxyImplementation.toLowerCase() };
-        const timeBeforeSearchAbi = Date.now();
-        let responseImplementation = await searchAbi(query);
-        addMetric(metrics, "time_searchAbiInternal", Date.now() - timeBeforeSearchAbi);
-
-        if (responseImplementation && !responseImplementation.abi.includes("Contract source code not verified")) {
-            const abiFromDb = JSON.parse(responseImplementation.abi);
-            const timeBeforeDecodeInputs = Date.now();
-            decodeInputs(element, abiFromDb, web3, responseImplementation.contractName);
-            addMetric(metrics, "time_decodeInputsInternal", Date.now() - timeBeforeDecodeInputs);
-            if (!element.activity || element.activity == null) {
-                await tryMethodSignature(element, web3, metrics);
-            }
-        } else {
-            await tryMethodSignature(element, web3, metrics);
-        }
-       
-    }else{
-        const abiFromDb = JSON.parse(response.abi);
-        if(response.abi!='[]'){
-            const timeBeforeDecodeInputs = Date.now();
-            decodeInputs(element, abiFromDb, web3, response.contractName);  
-            addMetric(metrics, "time_decodeInputsInternal", Date.now() - timeBeforeDecodeInputs);
-        }
-        
-        
-        if (!element.activity) {
-            await tryMethodSignature(element, web3, metrics);
-        }
-        
-        // Final fallback
-        if (!element.activity) {
-            await handleUnverifiedContract(element, web3, metrics);
-        }
-    }
-}
-
-/**
- * 
- * @param {*} element 
- * @param {*} addressTo 
- * @param {*} apiKey 
- * @param {*} endpoint 
- * @param {*} web3 
- */
-async function handleAbiFetchErigon(element, addressTo, apiKey, endpoint, web3, metrics) {
-    let success = false;
-    
-    while (!success ) {
-        const timeBeforeFetchDelay = Date.now();
-        await new Promise((resolve) => setTimeout(resolve, 5000));
-        addMetric(metrics, "time_fetchAbiDelayInternal", Date.now() - timeBeforeFetchDelay);
-        
-        const timeBeforeFetchAbi = Date.now();
-        const callForAbi = await axios.get(
-            `${endpoint}&module=contract&action=getsourcecode&address=${addressTo}&apikey=${apiKey}`
-        );
-        addMetric(metrics, "time_fetchAbiInternal", Date.now() - timeBeforeFetchAbi);
-
-        const proxyImplementation = '';
-        const storeAbi = {
-            contractName: callForAbi.data.result[0].ContractName,
-            abi: callForAbi.data.result[0].ABI,
-            proxy: callForAbi.data.result[0].Proxy,
-            proxyImplementation: proxyImplementation,
-            contractAddress: addressTo,
-            sourceCode:callForAbi.data.result[0].SourceCode,
-            compilerVersion:callForAbi.data.result[0].CompilerVersion,
-        };
-
-        // Handle proxy contracts using DELEGATECALL pattern
-        if (callForAbi.data.result[0].Proxy === '1') {
-            const nextElement = element.calls?.[0];
-            let input=element.input?element.input:element.inputsCall;
-            if (nextElement && 
-                nextElement.type === "DELEGATECALL" && 
-                nextElement.from === element.to && 
-                nextElement.input === input) {
-                
-                const timeBeforeFetchProxyAbi = Date.now();
-                const anotherCallForAbi = await axios.get(
-                    `${endpoint}&module=contract&action=getsourcecode&address=${nextElement.to}&apikey=${apiKey}`
-                );
-                addMetric(metrics, "time_fetchAbiInternal", Date.now() - timeBeforeFetchProxyAbi);
-                
-                const implementationAbi = {
-                    contractName: anotherCallForAbi.data.result[0].ContractName,
-                    abi: anotherCallForAbi.data.result[0].ABI,
-                    proxy: anotherCallForAbi.data.result[0].Proxy,
-                    proxyImplementation: '',
-                    contractAddress: nextElement.to,
-                    sourceCode:anotherCallForAbi.data.result[0].SourceCode,
-                    compilerVersion:anotherCallForAbi.data.result[0].CompilerVersion,
-                };
-                
-                if (!anotherCallForAbi.data.result[0].ABI.includes("Contract source code not verified")) {
-                    const timeBeforeDecodeInputs = Date.now();
-                    decodeInputs(element, anotherCallForAbi.data.result[0].ABI, web3, 
-                        anotherCallForAbi.data.result[0].ContractName);
-                    addMetric(metrics, "time_decodeInputsInternal", Date.now() - timeBeforeDecodeInputs);
-                    
-                    if (!element.activity && element.activity==null) {
-                        await tryMethodSignature(element, web3, metrics);
-                    } else {
-                        storeAbi.proxyImplementation = nextElement.to;
-                        await saveAbi(implementationAbi);
-                    }
-                } else {
-                    await handleUnverifiedContract(element, web3, metrics);
-                }
-            }else{
-                if (!callForAbi.data.result[0].ABI.includes("Contract source code not verified")) {
-                    const timeBeforeDecodeInputs = Date.now();
-                    decodeInputs(element, callForAbi.data.result[0].ABI, web3, callForAbi.data.result[0].ContractName);
-                    addMetric(metrics, "time_decodeInputsInternal", Date.now() - timeBeforeDecodeInputs);
-                    
-                    if (!element.activity && element.activity==null) {
-                        await tryMethodSignature(element, web3, metrics);
-                    } 
-                } else {
-                    await handleUnverifiedContract(element, web3);
-                }
-            }
-            
-            await saveAbi(storeAbi);
-            success = true;
-        } else if (!callForAbi.data.message.includes("NOTOK")) {
-            // Regular contract
-                if (storeAbi.abi!='[]' && !callForAbi.data.result[0].ABI.includes("Contract source code not verified")) {
-                    const timeBeforeDecodeInputs = Date.now();
-                    decodeInputs(element, callForAbi.data.result[0].ABI, web3, 
-                        callForAbi.data.result[0].ContractName);
-                    addMetric(metrics, "time_decodeInputsInternal", Date.now() - timeBeforeDecodeInputs);
-                    
-                    if (!element.activity && element.activity==null) {
-                        await tryMethodSignature(element, web3, metrics);
-                    } else {
-                        await saveAbi(storeAbi);
-                    }
-                } else {
-                    if(!element.activity){
-                        await handleUnverifiedContract(element, web3, metrics);
-                    }
-                }
-            
-            success = true;
-        }
-    }
-    if (!success) {
-        console.log(`handleAbiFetchErigon: reached for address ${addressTo}`);
     }
 }
 
@@ -581,10 +335,10 @@ async function decodeInternalRecursive(internalCalls, smartContract, networkData
         addMetric(metrics, "time_searchAbiInternal", Date.now() - timeBeforeSearchAbi);
         
         if (!response) {
-            await handleAbiFetchErigon(element, addressTo, networkData.apiKey, 
-                networkData.endpoint, web3, metrics);
+            await fetchAndDecodeAbi(element, addressTo, networkData.apiKey,
+                networkData.endpoint, web3, metrics, true);
         } else {
-            await handleAbiFromDbErigon(element, response, web3, metrics);
+            await handleAbiFromDb(element, response, web3, metrics);
         }
 
         if (!simulation) {
@@ -603,7 +357,7 @@ async function decodeInternalRecursive(internalCalls, smartContract, networkData
             delete element.inputsCall;
             delete element.input;
         } else {
-            element.inputsCall = element.input;
+            element.inputsCall = element.input ?? element.inputsCall;
             delete element.input;
         }
         

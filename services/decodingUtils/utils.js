@@ -38,10 +38,11 @@ function decodeTransactionInputs(tx,contractAbi,web3) {
 function parseAbiSafely(abi) {
     if (!abi || (typeof abi === "string" && abi.includes("Contract source code not verified"))) return null;
     try {
-        const parsedAbi = Array.isArray(abi) ? abi : JSON.parse(abi);
-        return Array.isArray(parsedAbi) && parsedAbi.length > 0 ? parsedAbi : null;
-    } catch (err) {
-        console.log("ABI parse failed for event decoding: " + err.message);
+        const parsedAbi = typeof abi === "string" ? JSON.parse(abi) : abi;
+        if (!Array.isArray(parsedAbi) || !parsedAbi.length) return null;
+        return parsedAbi.every(entry => typeof entry?.type === "string") ? parsedAbi : null;
+    } catch {
+        console.warn("Could not parse contract ABI as JSON");
         return null;
     }
 }
@@ -495,6 +496,7 @@ function decodeInput(type, value, web3) {
 }
 
 module.exports={
+    parseAbiSafely,
     decodeTransactionInputs,
     getEvents,
     iterateInternalForEvent,
