@@ -17,6 +17,7 @@ function createReport(network) {
         network,
         database: `${network}_DB`,
         startedAt: new Date().toISOString(),
+        metrics: { time_traceFilter: 0, time_fetchTransactions: 0, time_fetchBlocks: 0, rpcRequests: 0, etherscanRequests: 0 },
         transactions: []
     };
 }
@@ -65,7 +66,7 @@ function buildMongoFilters(transactions) {
 }
 
 // Un errore nella scrittura del report non deve mai far fallire l'estrazione
-function saveReport(report, extractionError = null) {
+async function saveReport(report, extractionError = null) {
     try {
         const summary = { total: report.transactions.length };
         for (const status of Object.values(STATUS)) {
@@ -80,19 +81,16 @@ function saveReport(report, extractionError = null) {
             // valorizzato se l'estrazione si è interrotta: l'elenco può essere incompleto
             ...(extractionError ? { extractionError: extractionError.message } : {}),
             summary,
+            metrics: report.metrics,
+            resumedFromBlock: report.resumedFromBlock,
             mongoFilters: buildMongoFilters(report.transactions),
             transactions: report.transactions
         };
 
-        fs.mkdirSync(reportDir, { recursive: true });
+        await fs.promises.mkdir(reportDir, { recursive: true });
         const fileName = `${report.startedAt.replace(/[:.]/g, "-")}_${report.network}.json`;
         const filePath = path.join(reportDir, fileName);
-        fs.writeFileSync(filePath, JSON.stringify(output, null, 2));
-
-        console.log("\n===== TRANSAZIONI ESTRATTE =====");
-        for (const t of report.transactions) {
-            console.log(`${t.status.padEnd(12)} ${t.transactionHash}  ${t.collection ?? "-"}`);
-        }
+        await fs.promises.writeFile(filePath, JSON.stringify(output));
         console.log(Object.entries(summary).map(([key, value]) => `${key}: ${value}`).join(" | "));
         console.log(`Report salvato in ${filePath}\n`);
     } catch (err) {

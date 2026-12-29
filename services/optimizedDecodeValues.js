@@ -3,6 +3,7 @@ const fs = require('fs');
 let web3;
 let mainContractName;
 let contractCompiled;
+let parsedCompiled;
 let storageTypes = {};
 let accessInfo = null;
 let touchedSlots = new Set();
@@ -69,6 +70,7 @@ async function optimizedDecodeValues(sstore, contractTree, shaTraces, functionSt
     accessInfo = accessInfoPassed && accessInfoPassed.readSlots && accessInfoPassed.writtenSlots ? accessInfoPassed : null;
 
     web3 = web3Variable;
+    if (contractCompiled !== contractCompiledPassed) parsedCompiled = undefined;
     contractCompiled = contractCompiledPassed;
     mainContractName = mainContract
     // dimensioni dei tipi, servono per estrarre le variabili che condividono uno slot
@@ -189,12 +191,12 @@ function decodingSimpleStorage(mainContract,functionStorage,shatracesProcessed,c
 }
 function removeDuplicate(result){
     let uniqueResults = [];
-    let seen =[];
+    const seen = new Set();
 
     result.forEach((element) => {
         const key =element.type+element.variableName+element.variableRawValue+element.variableValue;
-        if (!seen.includes(key)) {
-            seen.push(key);
+        if (!seen.has(key)) {
+            seen.add(key);
             uniqueResults.push(element);
         }
     });
@@ -920,13 +922,13 @@ function getStructMembersByVariable(variable, mainContractCompiled) {
             if(structType.includes("mapping")){
                 let temp=structType.split(",")[1];
                 let structInsideMapping=temp.substring(0,temp.length-1);
-                for (type in storageTypes) {
+                for (const type in storageTypes) {
                     if (type===structInsideMapping) {
                         members= storageTypes[type].members;
                     }
                 }
             }else{
-                for (type in storageTypes) {
+                for (const type in storageTypes) {
                     if (type===structType) {
                         members = storageTypes[type].members;
                     }
@@ -938,13 +940,13 @@ function getStructMembersByVariable(variable, mainContractCompiled) {
             if(structType.includes("mapping")){
                 let temp=structType.split(",")[1];
                 let structInsideMapping=temp.substring(0,temp.length-1);
-                for (type in storageTypes) {
+                for (const type in storageTypes) {
                     if (type===structInsideMapping) {
                         members= storageTypes[type].members;
                     }
                 }
             }else{
-                for (type in storageTypes) {
+                for (const type in storageTypes) {
                     if (type===structType) {
                         members = storageTypes[type].members;
                     }
@@ -960,7 +962,9 @@ function getStructMembersByVariable(variable, mainContractCompiled) {
 }
 
 function getMainContractCompiled(mainContract) {
-    const testContract = JSON.parse(contractCompiled);
+    const testContract = parsedCompiled ??= typeof contractCompiled === "string"
+        ? JSON.parse(contractCompiled) : contractCompiled;
+    if (!testContract?.contracts) return null;
     // il contratto può non essere il primo del file, e il file può avere un nome qualsiasi
     // (es. "contracts/real_latest.sol" e non "contract0")
     for (const file in testContract.contracts) {
@@ -984,4 +988,11 @@ function extractFromSlot(word, variable) {
     const end = 64 - Number(variable.offset || 0) * 2;
     return hex.slice(end - size * 2, end).padStart(64, "0");
 }
-module.exports = { optimizedDecodeValues };
+function resetStorageDecoder() {
+    web3 = mainContractName = contractCompiled = parsedCompiled = undefined;
+    storageTypes = {};
+    touchedSlots = new Set();
+    accessInfo = null;
+}
+
+module.exports = { optimizedDecodeValues, resetStorageDecoder };

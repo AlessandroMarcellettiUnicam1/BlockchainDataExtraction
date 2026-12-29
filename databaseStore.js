@@ -2,7 +2,6 @@ const {connectDB} = require("./config/db");
 const mongoose = require("mongoose");
 const {
     extractionLogSchema,
-    extractionAbiSchema,
     extractionMetricsSchema,
     baselineWorkerMetricsSchema,
     singleTraceSchema,
@@ -14,7 +13,6 @@ const {
     sessionRuleBlacklistSchema
 } = require("./schema/data");
 const {getModelByContractAddress} = require('./query/query');
-const {searchAbi} =require("./query/query");
 const {
     splitIntoChunks,
     joinChunkPayloads,
@@ -27,19 +25,44 @@ const {
     STATUS_BUCKETS
 } = require('./services/simulationUtils/xesStorageUtils');
 
-async function saveTransaction(data, contractAddress) {
+async function saveTransaction(data, contractAddress, options = {}) {
     try {
-        const TransactionModel = getModelByContractAddress(contractAddress);
-        
-        const newTransaction = new TransactionModel(data);
-        await newTransaction.save()
+        const Transaction = getModelByContractAddress(contractAddress);
+        const { previous, coverage, partial } = options;
+        const record = new Transaction(data);
+        if (coverage) record.extractionCoverage = {
+            ...coverage, partial: Boolean(partial), revision: record._id.toString()
+        };
+        if (!previous) {
+            await record.save();
+        } else {
+            // Do not replace good data after a timeout, a partial trace or a concurrent upgrade.
+            if (previous.richer) return { saved: false, error: "Conservata la versione precedente più completa" };
+            if (partial) return { saved: false, error: "Risultato parziale, conservata la versione precedente" };
+            await record.validate();
+            const { _id, ...fields } = record.toObject();
+            const filter = {
+                transactionHash: data.transactionHash,
+                contractAddress: data.contractAddress,
+                "extractionCoverage.revision": previous.revision ?? { $exists: false }
+            };
+            // Older documents may predate extractionCoverage. Preserve populated fields
+            // when a layout is unavailable or the new run did not request internal storage.
+            if (!fields.storageState?.length) filter["storageState.0"] = { $exists: false };
+            if (!fields.internalTxs?.length) filter["internalTxs.0"] = { $exists: false };
+            if (!coverage?.internalStorage) filter["internalTxs.storageState.0"] = { $exists: false };
+            const update = { $set: fields };
+            if (!fields.revertReason) update.$unset = { revertReason: "" };
+            const saved = await Transaction.collection.updateOne(filter, update);
+            if (!saved.matchedCount) return { saved: false, error: "Conservata la versione precedente, più completa o modificata durante l'estrazione" };
+        }
         return { saved: true };
-
     } catch (err) {
-        console.error('Error saving data: ', err);
+        console.error("Error saving data:", err.message);
         return { saved: false, error: err.message };
     }
 }
+
 async function saveExtractionLog(userLog) {
     try {
         const ExtractionLog = mongoose.model('ExtractionLog', extractionLogSchema, 'ExtractionLog');
@@ -52,29 +75,17 @@ async function saveExtractionLog(userLog) {
     }
 }
 async function saveAbi(storeAbi) {
-    if (Array.isArray(storeAbi.abi)) {
-        storeAbi.abi = JSON.stringify(storeAbi.abi);
-    }
-    let query = {
-        contractName: storeAbi.contractName,
-        contractAddress: storeAbi.contractAddress.toLowerCase()
-    };
-    const response = await searchAbi(query);
-    if(response){
-        return;
-    }else{
-        try {
-            const ExtractionAbi = mongoose.model('ContractData', extractionAbiSchema, 'ContractData');
-            const newExtractionAbi = new ExtractionAbi(storeAbi);
-            await newExtractionAbi.save();
-
-        } catch (err) {
-            if (err.code === 11000) {
-            console.log('Duplicate ABI detected');
-            } else {
-            console.error('Error saving data: ', err);
-            }
-        }
+    const abi = Array.isArray(storeAbi.abi) ? JSON.stringify(storeAbi.abi) : storeAbi.abi;
+    if (!abi || abi === "[]" || abi.includes("Contract source code not verified")) return;
+    const contractAddress = storeAbi.contractAddress.toLowerCase();
+    const collection = mongoose.connection.db.collection("ContractData");
+    const record = { ...storeAbi, abi, contractAddress };
+    // Do not overwrite a compiled tree or a valid implementation with a partial record.
+    const existing = await collection.findOne({ contractAddress }, { projection: { abi: 1 } });
+    if (!existing) {
+        await collection.updateOne({ contractAddress }, { $setOnInsert: record }, { upsert: true });
+    } else if (!existing.abi || existing.abi === "[]" || String(existing.abi).includes("Contract source code not verified")) {
+        await collection.updateOne({ _id: existing._id, abi: existing.abi }, { $set: record });
     }
 }
 

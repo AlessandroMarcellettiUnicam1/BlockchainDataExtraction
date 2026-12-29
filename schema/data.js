@@ -53,6 +53,7 @@ const internalTxSchema = new mongoose.Schema({
 
 
 const transactionSchema = new mongoose.Schema({
+    extractionCoverage: mongoose.Schema.Types.Mixed,
     functionName: {type: String},
     transactionHash: {type: String, unique: true},
     contractAddress: {type: String},
@@ -114,6 +115,13 @@ const extractionMetricsSchema = new mongoose.Schema({
     blockNumber: { type: Number },
 
     time_totalTransactionExtraction: { type: Number },
+    time_total: Number, time_workerStartup: Number, time_cleanup: Number,
+    time_contractPreparation: Number, time_receipt: Number, time_traceStream: Number,
+    time_storageProcessing: Number, time_callTracer: Number, time_abiLookup: Number,
+    time_rateLimitWait: Number, time_decodeInputs: Number, time_decodeEvents: Number,
+    time_saveDatabase: Number, rpcRequests: Number, receiptRequests: Number, traceBytes: Number,
+    abiCacheHits: Number, abiCacheMisses: Number, etherscanRequests: Number, fourByteRequests: Number,
+    internalCalls: Number, uniqueContracts: Number, decodedEvents: Number, memoryPeakMB: Number,
     
     time_getContractCodeEtherscan: { type: Number },
     time_getCompiledData: { type: Number },

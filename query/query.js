@@ -84,7 +84,7 @@ async function searchTransaction(query) {
 function getModelByContractAddress(contractAddress) {
 	return mongoose.model(contractAddress, transactionSchema, contractAddress);
 }
-async function searchAbi(query) {
+async function searchAbi(query, projection) {
 	const { contractAddress } = query;
 
 	if (!contractAddress) {
@@ -93,11 +93,7 @@ async function searchAbi(query) {
 
 	try {
 		const collection = mongoose.connection.db.collection("ContractData");
-		const result = await collection.find(query).toArray();
-		if (result.length > 0) {
-			return result[0];
-		}
-		return null;
+		return await collection.findOne(query, { projection });
 	} catch (error) {
 		getEventsData;
 		console.error("Error fetching ABI:", error);

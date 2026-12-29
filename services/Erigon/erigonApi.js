@@ -22,7 +22,8 @@ async function getEventFromErigon(transactionHash,networkData){
     const response = await fetch(networkData.web3Endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(60000)
     });
 
     if (!response.ok) {
@@ -48,7 +49,8 @@ async function getTransactionReceipt(transactionHash,networkData){
     const response = await fetch(networkData.web3Endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(60000)
     });
 
     if (!response.ok) {
@@ -81,7 +83,8 @@ async function getBlockFromErigon(transactionHash,networkData,fullTrace){
     const response = await fetch(networkData.web3Endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(60000)
     });
 
     if (!response.ok) {
@@ -197,7 +200,7 @@ function makeRpcCallStreaming(url, method, params) {
  * Analizza il JSON delle trace e crea una mappa gerarchica
  * transazione padre -> tutte le sue chiamate interne
  */
-async function buildTransactionHierarchy(contractAddressesFrom, contractAddressesTo, fromBlock, toBlock, networkData) {
+async function* tracePages(contractAddressesFrom, contractAddressesTo, fromBlock, toBlock, networkData, metrics = {}) {
     const rpcUrl = networkData.web3Endpoint;
     const firstBlock = Number.parseInt(fromBlock);
     const lastBlock = Number.parseInt(toBlock);
@@ -219,10 +222,12 @@ async function buildTransactionHierarchy(contractAddressesFrom, contractAddresse
     // trace_filter result, which can otherwise grow to hundreds of MB.
     const pageSize = 1000;
     const blockChunkSize = 10000;
-    const traceByTransactionHash = new Map();
+    let total = 0;
 
     for (let chunkStart = firstBlock; chunkStart <= lastBlock; chunkStart += blockChunkSize) {
         const chunkEnd = Math.min(chunkStart + blockChunkSize - 1, lastBlock);
+        // A transaction belongs to one block. Non-overlapping ranges need only a local set.
+        const seen = new Set();
         let after = 0;
 
         while (true) {
@@ -238,6 +243,7 @@ async function buildTransactionHierarchy(contractAddressesFrom, contractAddresse
             if (fromAddresses.length > 0 && toAddresses.length > 0) filter.mode = "union";
 
             try {
+                const start = performance.now();
                 const response = await axios.post(rpcUrl, {
                     jsonrpc: "2.0",
                     method: "trace_filter",
@@ -252,23 +258,22 @@ async function buildTransactionHierarchy(contractAddressesFrom, contractAddresse
                     throw new Error(response.data.error.message || "Errore RPC trace_filter");
                 }
 
-                const tracePage = response.data.result || [];
+                metrics.time_traceFilter = (metrics.time_traceFilter || 0) + performance.now() - start;
+                metrics.rpcRequests = (metrics.rpcRequests || 0) + 1;
+                const tracePage = response.data.result;
+                if (!Array.isArray(tracePage)) throw new Error("Missing trace_filter result");
+                const traces = [];
                 for (const trace of tracePage) {
-                    if (trace.transactionHash && !traceByTransactionHash.has(trace.transactionHash)) {
-                        traceByTransactionHash.set(trace.transactionHash, {
-                            transactionHash: trace.transactionHash,
-                            blockHash: trace.blockHash
-                        });
-                    }
+                    const hash = trace.transactionHash;
+                    if (!hash || seen.has(hash)) continue;
+                    seen.add(hash);
+                    traces.push({ transactionHash: hash, blockHash: trace.blockHash });
                 }
-
-                console.log(
-                    `[Erigon API] trace_filter blocchi ${chunkStart}-${chunkEnd}, ` +
-                    `offset ${after}: ${tracePage.length} trace, ` +
-                    `${traceByTransactionHash.size} transazioni uniche`
-                );
-
-                if (tracePage.length < pageSize) break;
+                total += traces.length;
+                console.log("[Erigon API] trace_filter blocchi", chunkStart, chunkEnd, "offset", after, "transazioni uniche", total);
+                const complete = tracePage.length < pageSize;
+                yield { traces, chunkStart, chunkEnd, complete };
+                if (complete) break;
                 after += tracePage.length;
             } catch (err) {
                 console.error(
@@ -280,92 +285,80 @@ async function buildTransactionHierarchy(contractAddressesFrom, contractAddresse
         }
     }
 
-    const traces = Array.from(traceByTransactionHash.values());
-    if (traces.length === 0) {
-        console.log(`[Erigon API] Nessuna traccia disponibile per i blocchi ${fromBlock}-${toBlock}`);
-        return [];
+}
+
+// JSON-RPC batches can arrive out of order. Retry only missing or failed members
+// individually, including when a provider rejects the whole batch.
+async function rpcBatch(url, method, params, metrics = {}, post = axios.post) {
+    if (!params.length) return [];
+    const bodies = params.map((args, id) => ({ jsonrpc: "2.0", method, params: args, id }));
+    const options = { timeout: 60000 };
+    const byId = new Map();
+    if (bodies.length > 1) {
+        try {
+            metrics.rpcRequests = (metrics.rpcRequests || 0) + bodies.length;
+            const { data } = await post(url, bodies, options);
+            if (Array.isArray(data)) {
+                for (const row of data) if (row?.result != null && !row.error) byId.set(row.id, row.result);
+            }
+        } catch (err) {
+            if (![400, 413].includes(err.response?.status)) throw err;
+        }
     }
-
-    const txMap = new Map();
-    const blockCache = new Map();
-    for (const trace of traces) {
-        const txHash = trace.transactionHash;
-        const publicTransaction = await getEventFromErigon(txHash, networkData);
-        if (!publicTransaction) {
-            console.warn("[Erigon API] Transazione non disponibile, traccia ignorata", {
-                transactionHash: txHash
-            });
-            continue;
+    const results = [];
+    for (const body of bodies) {
+        if (!byId.has(body.id)) {
+            metrics.rpcRequests = (metrics.rpcRequests || 0) + 1;
+            const { data } = await post(url, body, options);
+            if (data?.error || data?.id !== body.id || data.result == null) {
+                throw new Error(data?.error?.message || method + " missing result for " + body.params[0]);
+            }
+            byId.set(body.id, data.result);
         }
-
-        if (!blockCache.has(trace.blockHash)) {
-            blockCache.set(trace.blockHash, await getBlockFromErigon(trace.blockHash, networkData, false));
-        }
-        const timestamp = blockCache.get(trace.blockHash);
-        if (!timestamp) {
-            console.warn("[Erigon API] Blocco non disponibile, traccia ignorata", {
-                transactionHash: txHash,
-                blockHash: trace.blockHash
-            });
-            continue;
-        }
-
-        let contractAddress = publicTransaction.to;
-        if (!contractAddress) {
-            const receipt = await getTransactionReceipt(txHash, networkData);
-            contractAddress = receipt?.contractAddress;
-        }
-        if (!contractAddress) {
-            console.warn("[Erigon API] Indirizzo del contratto non disponibile, traccia ignorata", {
-                transactionHash: txHash
-            });
-            continue;
-        }
-        if (!txMap.has(txHash)) {
-            txMap.set(txHash, {
-                hash: txHash,
-                from: publicTransaction.from,
-                to: contractAddress,
-                value: publicTransaction.value,
-                gasUsed: publicTransaction.gas,
-                input: publicTransaction.input,
-                blockNumber: publicTransaction.blockNumber,
-                timestamp: timestamp.timestamp
-            });
-        }
-
-        // const txData = txMap.get(txHash);
-        // const isMainCall = !trace.traceAddress || trace.traceAddress.length === 0;
-       /* if (isMainCall) {
-            txData.parentCall = {
-                from: trace.action?.from,
-                to: trace.action?.to,
-                value: trace.action?.value,
-                gas: trace.action?.gas,
-                input: trace.action?.input,
-                callType: trace.action?.callType || trace.type,
-                gasUsed: trace.result?.gasUsed,
-                output: trace.result?.output
-            };
-        } else {
-            txData.internalCalls.push({
-                from: trace.action?.from,
-                to: trace.action?.to,
-                value: trace.action?.value,
-                gas: trace.action?.gas,
-                input: trace.action?.input,
-                callType: trace.action?.callType || trace.type,
-                traceAddress: trace.traceAddress,
-                depth: trace.traceAddress.length,
-                gasUsed: trace.result?.gasUsed,
-                output: trace.result?.output,
-                subtraces: trace.subtraces
-            });
-        }*/
+        results.push(byId.get(body.id));
     }
-    let txMapArr = Array.from(txMap.values());
-    return txMapArr;
-    
+    return results;
+}
+
+async function fetchTransactions(traces, networkData, timestampCache, metrics = {}) {
+    const url = networkData.web3Endpoint;
+    const start = performance.now();
+    const txs = await rpcBatch(url, "eth_getTransactionByHash", traces.map(t => [t.transactionHash]), metrics);
+    metrics.time_fetchTransactions = (metrics.time_fetchTransactions || 0) + performance.now() - start;
+    const blockStart = performance.now();
+    const missing = [...new Set(traces.map(t => t.blockHash).filter(hash => !timestampCache.has(hash)))];
+    const blocks = await rpcBatch(url, "eth_getBlockByHash", missing.map(hash => [hash, false]), metrics);
+    blocks.forEach((block, index) => {
+        if (block.hash !== missing[index] || block.timestamp == null) throw new Error("Unexpected block response");
+        timestampCache.set(block.hash, block.timestamp);
+    });
+    metrics.time_fetchBlocks = (metrics.time_fetchBlocks || 0) + performance.now() - blockStart;
+    const creations = txs.filter(tx => !tx.to);
+    const receipts = await rpcBatch(url, "eth_getTransactionReceipt", creations.map(tx => [tx.hash]), metrics);
+    const byCreation = new Map(creations.map((tx, i) => [tx.hash, receipts[i]]));
+    return txs.map((tx, index) => {
+        const { transactionHash, blockHash } = traces[index];
+        if (tx.hash !== transactionHash || tx.blockHash !== blockHash) throw new Error("Inconsistent trace for " + transactionHash);
+        return {
+            hash: transactionHash, from: tx.from, to: tx.to || byCreation.get(tx.hash)?.contractAddress,
+            creationReceipt: byCreation.get(tx.hash),
+            value: tx.value, gasUsed: tx.gas, gasPrice: tx.gasPrice, input: tx.input,
+            blockNumber: tx.blockNumber, timestamp: timestampCache.get(blockHash)
+        };
+    });
+}
+
+// Retain the array API for callers outside the extraction pipeline.
+async function buildTransactionHierarchy(...args) {
+    const transactions = [];
+    for await (const { traces } of tracePages(...args)) {
+        const cache = new Map();
+        for (let i = 0; i < traces.length; i += 20) {
+            const batch = await fetchTransactions(traces.slice(i, i + 20), args[4], cache);
+            transactions.push(...batch.filter(tx => tx.to));
+        }
+    }
+    return transactions;
 }
 
 module.exports={
@@ -373,5 +366,6 @@ module.exports={
     getEventFromErigon,
     debugTransactionErigonStreaming,
     buildTransactionHierarchy,
+    tracePages, fetchTransactions, rpcBatch,
     getTransactionReceipt
 }

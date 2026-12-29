@@ -3,7 +3,7 @@ const { searchAbi}= require('../../query/query')
 const { Web3 } = require('web3');
 const axios = require("axios");
 const {saveAbi}= require("../../databaseStore")
-const hre = require("hardhat");
+
 const { isDeepStrictEqual } = require("node:util");
 
 const lastTraceByNetwork = new WeakMap();
@@ -75,17 +75,27 @@ function getProxyImplementationAddress(contractData) {
 }
 
 async function loadEventAbi(address, networkData) {
-    let info = await searchAbi({ contractAddress: address });
+    const cache = networkData.context?.eventAbis;
+    if (cache?.has(address)) return cache.get(address);
+    const result = await readEventAbi(address, networkData);
+    cache?.set(address, result);
+    return result;
+}
+
+async function readEventAbi(address, networkData) {
+    const context = networkData.context;
+    let info = context ? await context.abi(address) : await searchAbi({ contractAddress: address });
     let abi = parseAbiSafely(info?.abi);
     let implementation = getProxyImplementationAddress(info);
     let isProxy = String(info?.proxy) === "1" || !!implementation;
     if ((!abi || (isProxy && !implementation)) && networkData.endpoint && networkData.apiKey) {
         try {
-            info = await handleAbiFetch(address, networkData.apiKey, networkData.endpoint);
+            info = await handleAbiFetch(address, networkData.apiKey, networkData.endpoint, context);
             abi = parseAbiSafely(info?.abi) || abi;
             implementation = getProxyImplementationAddress(info) || implementation;
             isProxy = isProxy || String(info?.proxy) === "1" || !!implementation;
         } catch {
+            if (context) context.lookupFailed = true;
             console.warn(`ABI lookup failed for event decoding at ${address}`);
         }
     }
@@ -93,6 +103,7 @@ async function loadEventAbi(address, networkData) {
 }
 
 async function fetchEventTrace(transactionHash, networkData) {
+    if (networkData.context) networkData.context.metrics.rpcRequests++;
     try {
         const response = await fetch(networkData.web3Endpoint, {
             method: "POST",
@@ -200,6 +211,15 @@ async function decodeEventsForAddress(transactionHash, receiptLogs, contractAddr
 }
 
 async function getDecodedReceiptEvents(transactionHash, contractAddress, web3, networkData, contractAbi) {
+    const context = networkData.context;
+    if (context && context.hash === transactionHash) {
+        return context.events(contractAddress, contractAbi, async logs => {
+            const decoded = await decodeEventsForAddress(transactionHash, logs, contractAddress, web3, networkData, contractAbi);
+            context.decodedIndices ??= new Set();
+            for (const index of decoded.keys()) context.decodedIndices.add(index);
+            return logs.flatMap(log => decoded.has(log.logIndex) ? [decoded.get(log.logIndex)] : []);
+        });
+    }
     const receiptLogs = (await getEventFromErigon(transactionHash, networkData)) || [];
     const decoded = await decodeEventsForAddress(transactionHash, receiptLogs, contractAddress, web3, networkData, contractAbi);
     return receiptLogs.flatMap((log) => decoded.has(log.logIndex) ? [decoded.get(log.logIndex)] : []);
@@ -244,6 +264,12 @@ async function getEvents(transactionHash, block, contractAddress, web3, contract
     if (networkData?.web3Endpoint) {
         const decodedReceiptEvents = await getDecodedReceiptEvents(transactionHash, contractAddress, web3, networkData, parsedAbi);
         if (decodedReceiptEvents.length > 0) return decodedReceiptEvents;
+        if (networkData.context) {
+            const receipt = await networkData.context.receipt();
+            if (!receipt.logs.some(log => log.address.toLowerCase() === contractAddress.toLowerCase())) return [];
+            // Preserve the ABI fallback for matching logs (e.g. anonymous events).
+            if (parsedAbi) networkData.context.metrics.rpcRequests++;
+        }
     }
 
     if (!parsedAbi) return [];
@@ -266,6 +292,9 @@ async function getEvents(transactionHash, block, contractAddress, web3, contract
     return filteredEvents;
 }
 async function getEventFromErigon(transactionHash,networkData){
+  if (networkData.context && networkData.context.hash === transactionHash) {
+    return (await networkData.context.receipt()).logs;
+  }
     const body = {
     jsonrpc: "2.0",
     method: "eth_getTransactionReceipt",
@@ -299,6 +328,7 @@ async function getEventFromErigon(transactionHash,networkData){
  */
 async function getEventFromHardHat(transactionHash,networkData,hardhat,blockNumber){
     // Use the same provider that Hardhat uses
+    const hre = hardhat || require("hardhat");
     await hre.changeNetwork(networkData.networkName, blockNumber)
     // Get the transaction receipt (same as eth_getTransactionReceipt)
     const receipt = await hre.network.provider.send("eth_getTransactionReceipt", [transactionHash]);
@@ -342,12 +372,12 @@ async function getEventsForCall(transactionHash, block, call, networkData, web3,
  * @param {*} endpoint 
  * @returns 
  */
-async function handleAbiFetch(addressTo, apiKey, endpoint) {
+async function handleAbiFetch(addressTo, apiKey, endpoint, context) {
    
-    const callForAbi = await axios.get(
+    const callForAbi = context ? null : await axios.get(
         `${endpoint}&module=contract&action=getsourcecode&address=${addressTo}&apikey=${apiKey}`
     );
-    const result = callForAbi.data.result?.[0] || {};
+    const result = context ? await context.source(addressTo) : callForAbi.data.result?.[0] || {};
     const storeAbi = {
         contractName: result.ContractName,
         abi: result.ABI,
@@ -357,8 +387,9 @@ async function handleAbiFetch(addressTo, apiKey, endpoint) {
         compilerVersion: result.CompilerVersion,
         sourceCode: result.SourceCode
     }
-    if (!callForAbi.data.message.includes("NOTOK")) {
+    if (context ? parseAbiSafely(storeAbi.abi) : !callForAbi.data.message.includes("NOTOK")) {
         await saveAbi(storeAbi);
+        context?.remember(addressTo, storeAbi);
     }
     return storeAbi;
 }

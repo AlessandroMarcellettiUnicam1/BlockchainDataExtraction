@@ -19,14 +19,14 @@ function addMetric(metrics, key, value) {
  * @param {*} element 
  * @param {*} web3 
  */
-async function handleUnverifiedContract(element, web3, metrics) {
+async function handleUnverifiedContract(element, web3, metrics, context) {
     if (!element.input) element.input = ensureHexPrefix(element.inputsCall);
     
     if (element.input === "0x") {
         element.activity = "transfer";
         element.value = element.value || "0x";
     } else {
-        await tryMethodSignature(element, web3, metrics);
+        await tryMethodSignature(element, web3, metrics, context);
         if (!element.activity) {
             element.activity = element.input?.slice(0, 10) || element.inputsCall?.slice(0, 10);
         }
@@ -42,7 +42,7 @@ async function handleUnverifiedContract(element, web3, metrics) {
  * @param {*} web3 
  * @returns 
  */
-async function tryMethodSignature(element, web3, metrics) {
+async function tryMethodSignature(element, web3, metrics, context) {
     // 1. Unify the input source to prevent TypeErrors later
     const rawInput = element.input || element.inputsCall;
     
@@ -61,12 +61,11 @@ async function tryMethodSignature(element, web3, metrics) {
 
     try {
         const timeBeforeFourByte = Date.now();
-        const response = await axios.get(
-            `https://www.4byte.directory/api/v1/signatures/?hex_signature=${methodSignature}`
-        );
+        const results = context ? await context.signature(methodSignature) : (await axios.get(
+            `https://www.4byte.directory/api/v1/signatures/?hex_signature=${methodSignature}`,
+            { timeout: 15000 }
+        )).data.results;
         addMetric(metrics, "time_4byteLookupInternal", Date.now() - timeBeforeFourByte);
-        
-        const results = response.data.results;
 
         if (results && results.length > 0) {
             // 2. Loop through ALL results. If there's a collision, try decoding 
@@ -118,6 +117,7 @@ async function tryMethodSignature(element, web3, metrics) {
             }
         }
     } catch (err) {
+        if (context) context.lookupFailed = true;
         console.error(`Error fetching method signature for ${methodSignature}:`, err.message);
     }
     
@@ -131,8 +131,12 @@ async function tryMethodSignature(element, web3, metrics) {
  * @param {*} web3 
  * @param {*} contractName 
  */
-function decodeInputs(element, abi, web3, contractName) {
-    const decoder = new InputDataDecoder(abi);
+function decodeInputs(element, abi, web3, contractName, context) {
+    let decoder = context?.decoders.get(abi);
+    if (!decoder) {
+        decoder = new InputDataDecoder(abi);
+        context?.decoders.set(abi, decoder);
+    }
     const inputData = element.input?element.input:element.inputsCall;
     const tempResult = decoder.decodeData(inputData);
 
@@ -160,34 +164,41 @@ function decodeInputs(element, abi, web3, contractName) {
     });
 }
 
-async function decodeWithAbi(element, contract, web3, metrics) {
+async function decodeWithAbi(element, contract, web3, metrics, context) {
     if (!element.input) element.inputsCall = ensureHexPrefix(element.inputsCall);
     if (contract?.abi) {
         const start = Date.now();
-        decodeInputs(element, contract.abi, web3, contract.contractName);
+        decodeInputs(element, contract.abi, web3, contract.contractName, context);
         addMetric(metrics, "time_decodeInputsInternal", Date.now() - start);
     }
     if (!element.activity) {
-        await handleUnverifiedContract(element, web3, metrics);
+        await handleUnverifiedContract(element, web3, metrics, context);
     }
 }
 
-async function handleAbiFromDb(element, response, web3, metrics) {
+async function handleAbiFromDb(element, response, web3, metrics, context) {
     let contract = response;
-    if (String(response.proxy) === "1" && response.proxyImplementation) {
+    const next = element.calls?.[0] || element.possibleImplementation;
+    const historical = next?.type === "DELEGATECALL" && next.from === element.to &&
+        next.input === (element.input || ensureHexPrefix(element.inputsCall)) && next.to;
+    const implementation = historical || response.proxyImplementation;
+    if (String(response.proxy) === "1" && implementation) {
         const start = Date.now();
-        contract = await searchAbi({ contractAddress: response.proxyImplementation.toLowerCase() });
+        const address = implementation.toLowerCase();
+        contract = (context ? await context.abi(address) : await searchAbi({ contractAddress: address })) || response;
         addMetric(metrics, "time_searchAbiInternal", Date.now() - start);
     }
-    await decodeWithAbi(element, {
-        abi: parseAbiSafely(contract?.abi),
-        contractName: contract?.contractName
-    }, web3, metrics);
+    let abi = context?.parsedAbis.get(contract);
+    if (abi === undefined) {
+        abi = parseAbiSafely(contract.abi);
+        context?.parsedAbis.set(contract, abi);
+    }
+    await decodeWithAbi(element, { abi, contractName: contract.contractName }, web3, metrics, context);
 }
 
-async function fetchContract(address, apiKey, endpoint, metrics) {
+async function fetchContract(address, apiKey, endpoint, metrics, context) {
     const start = Date.now();
-    const { data } = await axios.get(
+    const { data } = context ? { data: { result: [await context.source(address)] } } : await axios.get(
         `${endpoint}&module=contract&action=getsourcecode&address=${address}&apikey=${apiKey}`
     );
     addMetric(metrics, "time_fetchAbiInternal", Date.now() - start);
@@ -205,20 +216,28 @@ async function fetchContract(address, apiKey, endpoint, metrics) {
     };
 }
 
-async function fetchAndDecodeAbi(element, addressTo, apiKey, endpoint, web3, metrics, isErigon) {
-    // A persistent explorer error must not stall every subsequent internal call.
-    const maxAttempts = isErigon ? 3 : 1;
+async function fetchAndDecodeAbi(element, addressTo, apiKey, endpoint, web3, metrics, isErigon, context) {
+    // The extraction broker already handles retries and limits across workers.
+    const maxAttempts = !context && isErigon ? 3 : 1;
     let contract;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        const start = Date.now();
-        await new Promise(resolve => setTimeout(resolve, 5000));
-        addMetric(metrics, "time_fetchAbiDelayInternal", Date.now() - start);
-        contract = await fetchContract(addressTo, apiKey, endpoint, metrics);
+        if (attempt) {
+            const start = Date.now();
+            await new Promise(resolve => setTimeout(resolve, 1000 * 2 ** (attempt - 1)));
+            addMetric(metrics, "time_fetchAbiDelayInternal", Date.now() - start);
+        }
+        try {
+            contract = await fetchContract(addressTo, apiKey, endpoint, metrics, context);
+        } catch (error) {
+            if (context) context.lookupFailed = true;
+        }
         if (contract) break;
     }
     if (!contract) {
+        // A transient failure is retried in future jobs, never once per occurrence within this job.
+        context?.remember(addressTo, { abi: null });
         console.warn("Explorer ABI lookup failed for", addressTo);
-        return handleUnverifiedContract(element, web3, metrics);
+        return handleUnverifiedContract(element, web3, metrics, context);
     }
 
     const next = isErigon ? element.calls?.[0] : element.possibleImplementation;
@@ -226,17 +245,40 @@ async function fetchAndDecodeAbi(element, addressTo, apiKey, endpoint, web3, met
     let target = contract;
     if (String(contract.proxy) === "1" && next?.type === "DELEGATECALL" && next.to &&
         next.from === element.to && next.input === input) {
-        target = await fetchContract(next.to, apiKey, endpoint, metrics);
+        target = await fetchContract(next.to, apiKey, endpoint, metrics, context).catch(() => {
+            if (context) context.lookupFailed = true;
+            return null;
+        });
         if (target?.abi) {
             contract.proxyImplementation = target.contractAddress;
             await saveAbi({ ...target });
+            context?.remember(next.to, target);
         }
     }
 
     // Cache the contract even when this particular selector is missing.
-    // saveAbi serializes its argument in place, so keep the decoder's array separate.
     if (contract.abi) await saveAbi({ ...contract });
-    await decodeWithAbi(element, target, web3, metrics);
+    context?.remember(addressTo, contract);
+    await decodeWithAbi(element, target, web3, metrics, context);
+}
+
+async function decodeCallInput(element, networkData, web3, blockNumber, metrics, isErigon) {
+    const { context, networkName, apiKey, endpoint } = networkData;
+    const address = element.to.toLowerCase();
+    const native = context?.precompile(address, networkName, blockNumber, context.timestamp);
+    if (native) {
+        element.activity = native;
+        element.contractType = "precompile";
+        element.inputsCall = element.input ?? element.inputsCall;
+        return;
+    }
+    const start = Date.now();
+    const response = context ? await context.abi(address) : await searchAbi({ contractAddress: address });
+    addMetric(metrics, "time_searchAbiInternal", Date.now() - start);
+    if (response && !(context && String(response.abi).includes("Contract source code not verified"))) {
+        return handleAbiFromDb(element, response, web3, metrics, context);
+    }
+    return fetchAndDecodeAbi(element, address, apiKey, endpoint, web3, metrics, isErigon, context);
 }
 
 async function handleAbiFetch(element, addressTo, apiKey, endpoint, web3, metrics) {
@@ -258,6 +300,7 @@ async function handleAbiFetch(element, addressTo, apiKey, endpoint, web3, metric
 async function decodeInternalTransaction(internalCalls, smartContract, web3, networkData,transactionHash,blockNumber, metrics) {
     if (!smartContract) {
         let seenEvent = new Set();
+        if (networkData.context) networkData.context.assignedEvents = [];
         await connectDB(networkData.networkName);
         for (const element of internalCalls) {
             element.events=[];
@@ -266,22 +309,14 @@ async function decodeInternalTransaction(internalCalls, smartContract, web3, net
                 console.warn(`Skipping internal ${element.type || "call"} without destination address`);
                 continue;
             }
-            const query = { contractAddress: addressTo.toLowerCase() };
-            const timeBeforeSearchAbi = Date.now();
-            const response = await searchAbi(query);
-            addMetric(metrics, "time_searchAbiInternal", Date.now() - timeBeforeSearchAbi);
-            if (!response) {
-                await handleAbiFetch(element, addressTo, networkData.apiKey, 
-                    networkData.endpoint, web3, metrics);
-            } else {
-                await handleAbiFromDb(element, response, web3, metrics);
-            }
+            await decodeCallInput(element, networkData, web3, blockNumber, metrics, false);
             const timeBeforeInternalEvents = Date.now();
             let eventsOfTheInternal=await getEventsForCall(transactionHash,blockNumber,element,networkData,web3);
             addMetric(metrics, "time_getEventsInternal", Date.now() - timeBeforeInternalEvents);
             eventsOfTheInternal.forEach((event)=>{
                 if (!seenEvent.has(event.eventSignature)) {
                     element.events.push(event);
+                    networkData.context?.assignedEvents?.push(event);
                     seenEvent.add(event.eventSignature)
                 }
             })
@@ -311,6 +346,8 @@ async function decodeInternalRecursive(internalCalls, smartContract, networkData
         element.events=[];
         const addressTo = element.to;
         if (!addressTo) {
+            // Keep the original fallback-to-from traversal for destinationless calls.
+            if (networkData.context) networkData.context.assignedEvents = undefined;
             element.callId = callId + "_" + idDepth;
             element.depth = depth;
             idDepth++;
@@ -321,7 +358,7 @@ async function decodeInternalRecursive(internalCalls, smartContract, networkData
             }
             continue;
         }
-        const query = { contractAddress: addressTo.toLowerCase() };
+
         
         element.callId = callId + "_" + idDepth;
         element.depth = depth;
@@ -330,16 +367,7 @@ async function decodeInternalRecursive(internalCalls, smartContract, networkData
         element.value = element.value ? web3.utils.hexToNumber(element.value) : 0;
         idDepth++;
         
-        const timeBeforeSearchAbi = Date.now();
-        const response = await searchAbi(query);
-        addMetric(metrics, "time_searchAbiInternal", Date.now() - timeBeforeSearchAbi);
-        
-        if (!response) {
-            await fetchAndDecodeAbi(element, addressTo, networkData.apiKey,
-                networkData.endpoint, web3, metrics, true);
-        } else {
-            await handleAbiFromDb(element, response, web3, metrics);
-        }
+        await decodeCallInput(element, networkData, web3, blockNumber, metrics, true);
 
         if (!simulation) {
             const timeBeforeInternalEvents = Date.now();
@@ -348,6 +376,7 @@ async function decodeInternalRecursive(internalCalls, smartContract, networkData
             eventInternal.forEach((event)=>{
                 if (!seenEvent.has(event.eventSignature)) {
                     element.events.push(event)
+                    networkData.context?.assignedEvents?.push(event);
                     seenEvent.add(event.eventSignature)
                 }
             })
@@ -367,7 +396,7 @@ async function decodeInternalRecursive(internalCalls, smartContract, networkData
                 web3, depth + 1, element.callId,transactionHash,blockNumber,seenEvent, simulation, metrics);
         }
     }
-    addMetric(metrics, "time_decodeInternalRecursive", Date.now() - timeRecursiveStart);
+    if (depth === 0) addMetric(metrics, "time_decodeInternalRecursive", Date.now() - timeRecursiveStart);
 }
 
 /**
@@ -388,12 +417,14 @@ async function debugInternalTransaction(transactionHash, web3Endpoint, metrics) 
             id: 1
         };
         
+        addMetric(metrics, "rpcRequests", 1);
         const timeBeforeCallTracer = Date.now();
         const response = await axios.post(web3Endpoint, payload, {
-            headers: { "Content-Type": "application/json" }
+            headers: { "Content-Type": "application/json" }, timeout: 300000
         });
         addMetric(metrics, "time_debugInternalCallTracer", Date.now() - timeBeforeCallTracer);
         
+        if (!response.data.result) throw new Error(response.data.error?.message || "Missing callTracer result");
         return response.data.result.calls || [];
     } catch (err) {
         console.error("debugInternalTransaction error:", err.message);
@@ -418,6 +449,7 @@ async function newDecodedInternalTransaction(transactionHash, smartContract, net
     //per la decode degli input stampare il tempo della decode degli input per capire se è possibile omettere il valore
     if (!smartContract && internalCalls) {
         let seenEvent = new Set();
+        if (networkData.context) networkData.context.assignedEvents = [];
         const timeBeforeConnectDb = Date.now();
         await connectDB(networkData.networkName);
         addMetric(metrics, "time_connectDbInternal", Date.now() - timeBeforeConnectDb);

@@ -1,5 +1,5 @@
 // Salvataggio dei dati intermedi dell'estrazione, attivo solo con DEBUG_TRACE=true.
-// Ogni worker elabora una sola transazione, quindi basta una cartella corrente per processo.
+// Ogni worker elabora una transazione per volta e cambia cartella all'inizio del lavoro.
 require("dotenv").config();
 const fs = require("fs");
 const path = require("path");
@@ -29,6 +29,7 @@ function safely(action) {
 }
 
 function start(transactionHash) {
+    currentDir = null;
     if (!enabled) return;
     try {
         const dir = path.join(baseDir, transactionHash);

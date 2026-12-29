@@ -1,41 +1,57 @@
-const {Web3} = require('web3');
-
-const fs = require('fs');
-const axios = require("axios");
-let contractAbi = {};
-const { getCompiledData, getContractCodeEtherscan } = require ('../contractUtils/utils')
-const hre = require("hardhat");
+require("dotenv").config();
+const mongoose = require("mongoose");
+const { getCompiledData, getContractCodeEtherscan } = require("../contractUtils/utils");
+const { repairCachedEvents, decodeTransactionInputs } = require("../decodingUtils/utils");
+const { searchAbi } = require("../../query/query");
+const { connectDB } = require("../../config/db");
+const { saveExtractionMetrics, saveCompiledContractData, saveAbi } = require("../../databaseStore");
 const traceDebug = require("../debugUtils/traceDebug");
 const extractionReport = require("./extractionReport");
+const { createPool } = require("./workerPool");
+const { processBatches } = require("./pipeline");
+const { lookup } = require("./providers");
+const { coverage, canUpgrade } = require("./coverage");
+const { memo, createContext } = require("./transactionContext");
+const { getTransactionReceipt } = require("../Erigon/erigonApi");
 
-const {searchTransaction,searchAbi}= require("../../query/query")
-const { saveExtractionLog} = require("../../databaseStore");
-const {connectDB} = require("../../config/db");
-const mongoose = require("mongoose");
-require('dotenv').config();
-const v8 = require('v8');
-const path = require('path');
-const { fork } = require("child_process");
+async function prepareTree(address, params, networkData, metrics, legacy) {
+    const { endpoint, apiKey } = networkData;
+    let record = await searchAbi({ contractAddress: address });
+    if (!record || !record.abi || String(record.abi).includes("Contract source code not verified")) {
+        const { result, stats } = await lookup(networkData, "source", address);
+        Object.assign(metrics, stats);
+        if (result.ABI === "Contract source code not verified") return createRawContractTreeFallback(record);
+        record = {
+            contractName: result.ContractName, abi: result.ABI, proxy: result.Proxy,
+            proxyImplementation: result.Implementation || "", sourceCode: result.SourceCode,
+            contractAddress: address, compilerVersion: result.CompilerVersion
+        };
+        await saveAbi(record);
+    }
+    if (Array.isArray(record.abi)) record = { ...record, abi: JSON.stringify(record.abi) };
+    if (params.option.default == 0) return createRawContractTreeFallback(record);
+    return getContractTree(legacy ? params.smartContract : null, address, endpoint, apiKey, record, metrics);
+}
 
-const {ethers} = require("hardhat");
-const {buildTransactionHierarchy} = require("../Erigon/erigonApi");
-const { repairCachedEvents } = require("../decodingUtils/utils");
-const { convertProcessSignalToExitCode } = require('util');
-const { saveExtractionMetrics, saveCompiledContractData } = require('../../databaseStore');
-
-/**
- * Method called by the server to extract the transactions
- *
- * @param mainContract - contract name
- * @param contractAddress - the contract address to be analyzed
- * @param fromBlock - the starting block number
- * @param toBlock - the ending block number
- * @param network - the network where the contract is deployed
- * @param filters - the filters to be applied to the transactions
- * @param smartContract - the smart contract uploaded file
- * @param option - is a object that contains different field to allow different type of extraction
- * @returns {Promise<*|*[]>} - the blockchain log with the extracted data
- */
+async function reuseRecord(db, collection, record, networkData) {
+    const { extractionCoverage, __v, ...log } = record;
+    if (!log.events?.some(event => event.eventName === "undefined")) return log;
+    try {
+        const context = createContext(log.transactionHash, { receiptRequests: 0, rpcRequests: 0, time_receipt: 0,
+            abiCacheHits: 0, abiCacheMisses: 0 }, searchAbi,
+            async (kind, value) => (await lookup(networkData, kind, value)).result,
+            () => getTransactionReceipt(log.transactionHash, networkData));
+        const events = await repairCachedEvents(log.transactionHash, log.events, { ...networkData, context });
+        if (events !== log.events) {
+            const result = await db.collection(collection).updateOne(
+                { transactionHash: log.transactionHash, events: log.events }, { $set: { events } });
+            if (result.matchedCount) log.events = events;
+        }
+    } catch (error) {
+        console.warn("Could not refresh undecoded events for", log.transactionHash, error.message);
+    }
+    return log;
+}
 
 async function getAllTransactions(oldParams, newParams, returnInMemory = false) {
     const network = (oldParams ? oldParams.network : null) || (newParams ? newParams.network : null);
@@ -46,6 +62,14 @@ async function getAllTransactions(oldParams, newParams, returnInMemory = false) 
         networkName:network
     };
     const report = extractionReport.createReport(network);
+    const pool = createPool();
+    const started = performance.now();
+    const trees = new Map();
+    const legacy = Boolean(oldParams);
+    const params = { ...(oldParams || newParams) };
+    params.option = { default: 1, internalStorage: 1, internalTransaction: 1, ...params.option };
+    const wanted = coverage(params.option, params.implementationContractAddress);
+    const memoryLogs = [];
     let extractionError = null;
     try{
         switch (network) {
@@ -76,126 +100,80 @@ async function getAllTransactions(oldParams, newParams, returnInMemory = false) 
         if (!networkData.web3Endpoint || !networkData.apiKey) {
             throw new Error(`Variabili d'ambiente mancanti per il network ${network}. Controlla il file .env e i percorsi di dotenv.`);
         }
-        //contractAddress = proxy address in which storage and txs are made
-        //mainContract = implementationContract name
-       /* const userLog = {
-            networkUsed: networkData.networkName,
-            proxyContract: contractAddress,
-            implementationContract: impl_contract,
-            contractName: mainContract,
-            fromBlock,
-            toBlock,
-            filters: {
-                ...Object.keys(filters).reduce((obj, key) => {
-                    obj[key] = filters[key]
-                    return obj
-                }, {})
-            },
-            timestampLog: new Date().toISOString()
-        }
-        
-        
-        await saveExtractionLog(userLog,networkData.networkName)*/
-        let contractTree;
-        let memoryLogs = [];
+        await connectDB(network);
+        const db = mongoose.connection.db;
+        // An address may have several historical ABI records. A non-unique index is intentional.
+        await db.collection("ContractData").createIndex({ contractAddress: 1 });
+        const pipeline = { params, legacy, networkData, db, report, wanted, debug: traceDebug.enabled, inMemory: returnInMemory };
 
-        await connectDB(networkData.networkName);
-        if(!oldParams && newParams){
-                console.log(`[${new Date().toISOString()}] Costruisco TransactionHierarchy`);
-                const txHierarchy = await buildTransactionHierarchy(newParams.contractAddressesFrom, newParams.contractAddressesTo, newParams.fromBlock, newParams.toBlock, networkData);
-                console.log(`[${new Date().toISOString()}] TransactionHierarchy Costruita`);
-                for(let tx of txHierarchy){
-                    try {
-                        const targetAbiAddress = newParams.implementationContractAddress ? 
-                                                 newParams.implementationContractAddress.toLowerCase() : 
-                                                 tx.to.toLowerCase();
-                        const query = { contractAddress: targetAbiAddress };
-                        let queryResult = await searchAbi(query);
-                        if (!queryResult || queryResult?.abi?.includes("Contract source code not verified")) {
-                            const anotherCallForAbi = await axios.get(
-                                `${networkData.endpoint}&module=contract&action=getsourcecode&address=${targetAbiAddress}&apikey=${networkData.apiKey}`
-                            );
-                            queryResult = {
-                                contractName: anotherCallForAbi.data.result[0].ContractName,
-                                abi: anotherCallForAbi.data.result[0].ABI,
-                                proxy: anotherCallForAbi.data.result[0].Proxy,
-                                proxyImplementation: '',
-                                sourceCode: anotherCallForAbi.data.result[0].SourceCode,
-                                contractAddress: targetAbiAddress,
-                                compilerVersion: anotherCallForAbi.data.result[0].CompilerVersion,
-
-                            }
-                        } else {
-                            console.log("contract found in the db");
-                        }
-                        const singleTxPerformance = {};
-                        contractTree = await getContractTree(null, targetAbiAddress, networkData.endpoint, networkData.apiKey, queryResult, singleTxPerformance);
-                        let temp = [tx];
-                        let storageData = await getStorageData(temp, queryResult.contractName, contractTree, tx.to, newParams.filters, newParams.smartContract, newParams.option, networkData, newParams.contractAddressesTo, returnInMemory, singleTxPerformance, report);
-                        console.log(`Storage Data: ${storageData}`)
-                        if (returnInMemory && storageData) memoryLogs = memoryLogs.concat(storageData);
-                    }
-                    catch (innerError) {
-                    // Se l'errore è "No contract found", viene catturato qui!
-                    // Stampiamo un avviso giallo, ma il programma NON crasha.
-                    console.warn(`[Warning] Impossibile estrarre la TX ${tx.hash}: ${innerError.message}. Passo alla successiva.`);
-                    // getStorageData gestisce da sé i propri errori: qui arrivano quelli precedenti
-                    extractionReport.addTransaction(report, tx, extractionReport.STATUS.FAILED, null, [innerError.message]);
-                    
-                    continue; 
+        async function extract({ tx, record, reusable, collection }, run) {
+            const start = performance.now();
+            const metrics = {};
+            try {
+                const address = legacy ? params.contractAddress : tx.to;
+                if (!address) throw new Error("Missing contract address");
+                const functions = params.filters?.functions;
+                if (reusable) {
+                    if (functions?.length && !functions.includes(record.functionName)) return;
+                    const log = await reuseRecord(db, collection, record, networkData);
+                    extractionReport.addTransaction(report, tx, extractionReport.STATUS.ALREADY_SAVED, collection);
+                    return returnInMemory ? log : undefined;
                 }
-            }
-        } else {
-            const query = { contractAddress: oldParams.implementationContractAddress.toLowerCase() };
-            let queryResult = await searchAbi(query);
-            const singleTxPerformance = {};
-            contractTree = await getContractTree(oldParams.smartContract, oldParams.implementationContractAddress, networkData.endpoint, networkData.apiKey, queryResult, singleTxPerformance);
-            const transactionList = await getTransactionFromContract(networkData, oldParams.contractAddress, oldParams.fromBlock, oldParams.toBlock);
-            
-            let storageData = await getStorageData(transactionList, oldParams.contractName, contractTree, oldParams.contractAddress, oldParams.filters, oldParams.smartContract, oldParams.option, networkData,null, returnInMemory, singleTxPerformance, report);
-            
-            if (storageData && storageData.length > 0) {
-                memoryLogs = storageData;
+                const target = (params.implementationContractAddress || address).toLowerCase();
+                if (trees.size >= 16 && !trees.has(target)) trees.delete(trees.keys().next().value);
+                const tree = await memo(trees, target, () => prepareTree(target, params, networkData, metrics, legacy));
+                metrics.time_contractPreparation = performance.now() - start;
+                if (functions?.length) {
+                    if (tx.input !== "0x" && tree.contractAbi) decodeTransactionInputs(tx, tree.contractAbi);
+                    const method = tx.input === "0x" ? "Transfer" : tx.inputDecoded?.method || tx.input?.slice(0, 10);
+                    if (!functions.includes(method)) return;
+                }
+                const previous = record ? {
+                    revision: record.extractionCoverage?.revision,
+                    richer: !canUpgrade(record.extractionCoverage, wanted)
+                } : null;
+                // Compiled solc output can be several MB. The parent owns the contract cache.
+                const { sourceCode, contractCompiled, fullContractTree, ...metadata } = tree;
+                const workerTree = (tree.storageLayoutFlag && wanted.publicStorage) || traceDebug.enabled
+                    ? { ...metadata, contractCompiled, fullContractTree } : metadata;
+                const worker = await run({
+                    tx, mainContract: legacy ? params.contractName : tree.contractName, contractTree: workerTree,
+                    contractAddress: address, smartContract: params.smartContract, option: params.option,
+                    networkData, addressRange: params.contractAddressesTo, returnInMemory,
+                    saveOptions: { previous, coverage: wanted, prepared: true }
+                });
+                extractionReport.addWorkerResult(report, tx, worker.report);
+                const total = performance.now() - start;
+                const combined = { ...metrics, ...worker.metrics };
+                for (const key of ["etherscanRequests", "fourByteRequests", "time_rateLimitWait"]) {
+                    combined[key] = (worker.metrics[key] || 0) + (metrics[key] || 0);
+                }
+                await saveExtractionMetrics({
+                    ...combined, transactionHash: tx.hash, blockNumber: Number(tx.blockNumber),
+                    time_totalTransactionExtraction: total, time_total: total
+                });
+                return worker.data;
+            } catch (err) {
+                extractionReport.addTransaction(report, tx, extractionReport.STATUS.FAILED, collection, [err.message]);
+                console.warn("Extraction failed", tx.hash, err.message);
             }
         }
-                
-        console.log(`Extraction finished: ${memoryLogs}`);
-        
-        return returnInMemory ? memoryLogs : [];
-       
-        // await removeCollectionFromDB(networkName).then(removeAddressCollection(contractAddress,process.env.LOG_DB_NAME));
-        // return result;
-        //changed contratAddress to impl since it contains the storage to evaluate
-        // return await getStorageData(contractTransactions, mainContract, contractTree, impl_contract, filters,smartContract);
-        // let csvRow = []
-        // csvRow.push({
-        //     transactionHash: null,
-        //     debugTime: null,
-        //     decodeTime: null,
-        //     totalTime: parseFloat((traceTime + decodeTime).toFixed(2))
-        // })
-        // stringify(csvRow, (err, output) => {
-        //     fs.appendFileSync('csvLogs.csv', output)
-        // })
+
+        await processBatches(pipeline, async items => {
+            const output = await pool.map(items, extract);
+            if (returnInMemory) memoryLogs.push(...output.filter(Boolean));
+        });
+        return memoryLogs;
     } catch (err) {
-        console.error(err)
         extractionError = err;
         throw err;
-    }finally{
-        extractionReport.saveReport(report, extractionError);
-        await cleanupResources();
+    } finally {
+        pool.close();
+        report.metrics.time_total = performance.now() - started;
+        await extractionReport.saveReport(report, extractionError);
     }
 }
 
-/**
- * 
- * @param {*} smartContract 
- * @param {*} impl_contract 
- * @param {*} endpoint 
- * @param {*} apiKey 
- * @param {*} mainContract 
- * @returns 
- */
 function createRawContractTreeFallback(queryResult = {}) {
     const abi = typeof queryResult?.abi === "string" && !queryResult.abi.includes("Contract source code not verified")
         ? queryResult.abi
@@ -325,259 +303,5 @@ async function getContractTree(smartContract,impl_contract,endpoint,apiKey,query
     contractsResult = null
     return contractTree;
 }
-/**
- * Recursive function to get all the trasaction in a block range
- * @param {*} networkData 
- * @param {*} contractAddress 
- * @param {*} fromBlock 
- * @param {*} toBlock 
- * @returns 
- */
-async function getTransactionFromContract(networkData, contractAddress, fromBlock, toBlock) {
-    // Make the API request
-    const response = await axios.get(
-        `${networkData.endpoint}&module=account&action=txlist` +
-        `&address=${contractAddress}&startblock=${fromBlock}&endblock=${toBlock}&sort=asc&apikey=${networkData.apiKey}`
-    );
 
-    // Extract result array
-    let contractTransactions = response.data?.result || [];
-
-    // If no transactions, just return empty array
-    if (contractTransactions.length === 0) {
-        return [];
-    }
-
-    // Find the last transaction’s block number
-    const lastBlock = parseInt(contractTransactions[contractTransactions.length - 1].blockNumber);
-
-    // If we haven’t reached the toBlock yet, keep fetching
-    if (lastBlock < toBlock) {
-        const nextBatch = await getTransactionFromContract(
-            networkData,
-            contractAddress,
-            lastBlock + 1, // <-- move startBlock forward
-            toBlock
-        );
-        contractTransactions = contractTransactions.concat(nextBatch);
-    }
-
-    return contractTransactions;
-}
-
-
-async function cleanupResources() {
-    try {
-        // Close database connections
-        // if (mongoose.connection.readyState !== 0) {
-        //     await mongoose.disconnect();
-        // }
-        
-        // Clean up web3 instance
-
-        // Clean up hardhat
-        if (hre && hre.network && hre.network.provider) {
-            await hre.run("clean");
-            await hre.network.provider.send("hardhat_reset");
-            if (hre.network.provider.removeAllListeners) {
-                hre.network.provider.removeAllListeners();
-            }
-        }
-
-        // Force garbage collection
-        if (global.gc) {
-            global.gc();
-        }
-    } catch (cleanupError) {
-        console.error('Error during cleanup:', cleanupError);
-    }
-}
-module.exports = {
-    getAllTransactions,
-};
-//CakeOFT
-//PixesFarmsLand
-//AdidasOriginals
-//getAllTransactions("CakeOFT");
-
-/**
- * Filters contract transactions based on user-defined criteria.
- *
- * @param {Array} contractTransactions - List of contract transactions.
- * @param {Object} filters - Filters to apply (gasUsed, gasPrice, timestamp, senders, functions).
- * @returns {Array} - Filtered transactions.
- */
-function applyFilters(contractTransactions, filters) {
-    const { gasUsed, gasPrice, timestamp, senders, functions } = filters;
-
-    return contractTransactions.filter(tx => {
-        const matchesSender = !senders.length || senders.includes(tx.from.toLowerCase());
-        const matchesFunction = !functions.length || functions.includes(tx.inputDecoded.method);
-        const matchesGasUsed = !gasUsed || (tx.gasUsed >= gasUsed[0] && tx.gasUsed <= gasUsed[1]);
-        const matchesGasPrice = !gasPrice || (tx.gasPrice >= gasPrice[0] && tx.gasPrice <= gasPrice[1]);
-        const matchesTimestamp = !timestamp || (
-            tx.timeStamp >= Math.floor(new Date(timestamp[0]).getTime() / 1000) &&
-            tx.timeStamp <= Math.floor(new Date(timestamp[1]).getTime() / 1000)
-        );
-
-        return matchesSender && matchesFunction && matchesGasUsed && matchesGasPrice && matchesTimestamp;
-    });
-}
-
-/**
- * Method used to compute the extraction phase, starting from the transactions extracted from Etherscan API.
- * The transactions are filtered using the filters provided by the user, then a search is carried out in the database
- * to avoid processing them again. If the transaction is not found in the database, it is debugged to proceed with storage decoding.
- *
- * @param {*} contractTransactions : list of transaction to extract
- * @param {*} mainContract : main contract to use to decode 
- * @param {*} contractTree 
- * @param {*} contractAddress 
- * @param {*} filters 
- * @param {*} smartContract 
- * @param {*} option 
- * @param {*} networkData 
- * @returns 
- */
-async function getStorageData(contractTransactions, mainContract, contractTree, contractAddress, filters, smartContract,option,networkData,addressRange,returnInMemory = false, singleTxPerformance = {}, report) {
-    let transactionsFiltered=null;
-    let extractedResults = [];
-    try{
-    // Apply filters to transactions
-        transactionsFiltered = applyFilters(contractTransactions, filters);
-        contractTransactions=null;
-        if (global.gc) global.gc();
-        // Establish database connection
-       
-        for(const tx of transactionsFiltered){
-            try {
-                const query = {
-                    transactionHash: tx.hash.toLowerCase(),
-                    contractAddress: contractAddress.toLowerCase()
-                };
-                // in debug la transazione va riestratta anche se è già nel database
-                const response = traceDebug.enabled ? null : await searchTransaction(query, networkData.networkName);
-                if (response) {
-                    console.log(`Transaction already processed: ${tx.hash}`);
-                    const { _id, __v, ...transactionData } = response[0]._doc || response[0];
-                    try {
-                        const originalEvents = transactionData.events;
-                        const events = await repairCachedEvents(query.transactionHash, originalEvents, networkData);
-                        if (events !== originalEvents) {
-                            const collection = mongoose.connection.db.collection(query.contractAddress);
-                            const result = await collection.updateOne(
-                                { ...query, events: originalEvents },
-                                { $set: { events } }
-                            );
-                            if (result.matchedCount) transactionData.events = events;
-                        }
-                    } catch {
-                        console.warn(`Could not refresh undecoded events for ${tx.hash}`);
-                    }
-                    extractionReport.addTransaction(report, tx, extractionReport.STATUS.ALREADY_SAVED, query.contractAddress);
-                    if (returnInMemory) {
-                        extractedResults.push(transactionData);
-                    }
-                } else {
-                    const tStartWorker = performance.now();
-                    const workerData = await runWorkerForTx(tx, mainContract, contractTree, contractAddress, smartContract, option, networkData, addressRange, returnInMemory);
-                    const timeWorker = parseFloat((performance.now() - tStartWorker).toFixed(3));
-                    extractionReport.addWorkerResult(report, tx, workerData?.report);
-                    // salvo metriche 
-                    if (workerData && workerData.metrics) {
-
-                        const totalTxTime = parseFloat(((singleTxPerformance.time_getContractTreeTotal || 0) + timeWorker).toFixed(3));
-
-                        const combinedMetrics = {
-                            transactionHash: tx.hash,
-                            blockNumber: parseInt(tx.blockNumber),
-                            time_totalTransactionExtraction: totalTxTime,
-                            ...singleTxPerformance, 
-                            ...workerData.metrics   
-                        };
-
-                        await saveExtractionMetrics(combinedMetrics);
-                    }
-
-                    if (returnInMemory && workerData && workerData.data) {
-                        extractedResults.push(workerData.data);
-                    }
-                }
-
-            }catch (e){
-                console.log("errore nel worker",e)
-                extractionReport.addTransaction(report, tx, extractionReport.STATUS.FAILED, null, [e.message]);
-            }
-        }
-       
-        return returnInMemory ? extractedResults : [];
-    } catch(err){
-        console.log(err)
-        return;
-    } finally{
-        if (transactionsFiltered) {
-            transactionsFiltered.length = 0;
-            transactionsFiltered = null;
-        }
-        if (global.gc) global.gc();
-        await hre.run("clean");
-        if (hre.network.provider.removeAllListeners) {
-            hre.network.provider.removeAllListeners();
-        }
-
-    }
-}
-
-function runWorkerForTx(tx, mainContract, contractTree, contractAddress, smartContract, option, networkData,addressRange,returnInMemory = false) {
-    const workerPath = path.join(__dirname, 'workerWithOption.js');
-    
-    return new Promise((resolve, reject) => {
-        const worker = fork(workerPath, [], {
-            execArgv: ['--max-old-space-size=4096', '--expose-gc']
-        });
-
-        // Send data to the worker
-        worker.send({
-            tx,
-            mainContract,
-            contractTree,
-            contractAddress,
-            smartContract,
-            option,
-            networkData,
-            addressRange,
-            returnInMemory
-        });
-
-        // Listen for messages
-        worker.on("message", (msg) => {
-            if (msg === "done") {
-                resolve(); 
-            } else if (msg && msg.status === "done") {
-                resolve({ data: msg.data, metrics: msg.metrics, report: msg.report });
-            } else if (msg.error) {
-                reject(new Error(msg.error));
-            }
-        });
-
-        // Handle worker exit
-        worker.on("exit", (code, signal) => {
-            if (code !== 0) {
-                reject(new Error(`Worker exited with code ${code} and signal ${signal}`));
-            } else {
-                resolve();
-            }
-        });
-
-        // Handle worker error
-        worker.on("error", (err) => {
-            reject(err);
-        });
-    });
-}
-
-
-// 0xa939a421a423fc2beb109f09f34d3fe96b3bb4bffaacd8203cc60e3d052efea3
-
-//ultima transazione
-// 0x8848f14a738c0f2bb87247e6796e1950068c14791f9b436b1b9d31c6747e695e
+module.exports = { getAllTransactions };
