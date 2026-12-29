@@ -96,6 +96,8 @@ async function getContractCodeEtherscan(contractAddress,endpoint,apiKey,queryRes
             data.proxy=etherscanResult.Proxy;
             data.contractName=etherscanResult.ContractName;
         }
+        // Cached ABI-only records may have no Solidity source to compile.
+        if (typeof data.sourceCode !== "string" || !data.sourceCode.trim()) return null;
         jsonCode=data.sourceCode;
         let i = 0;
 
@@ -117,6 +119,7 @@ async function getContractCodeEtherscan(contractAddress,endpoint,apiKey,queryRes
                 i++;
                 buffer += code
             }
+            if (!Object.values(contracts).some(file => file.content?.trim())) return null;
         } else {
             let actualContract = 'contract' + i;
             let code = jsonCode;
@@ -172,24 +175,34 @@ async function getCompiledData(contracts, contractName,compilerVersion) {
         for (const contract in contracts) {
             input.sources[contract] = {};
             input.sources[contract].content = contracts[contract].content;
-            solidityVersion = await detectVersion(contracts[contract].content)
+            if (contracts[contract].content?.trim()) {
+                solidityVersion = await detectVersion(contracts[contract].content);
+            }
         }
-    } else if (contracts) {
+    } else if (typeof contracts === "string" && contracts.trim()) {
         input.sources[contractName] = {};
         input.sources[contractName].content = contracts;
         solidityVersion = await detectVersion(contracts)
     }
+    if (!Object.values(input.sources).some(file => file.content?.trim())) return {};
+
+    const fallbackVersion = typeof solidityVersion === "string"
+        ? solidityVersion.replace(/^soljson-/, "").replace(/\.js$/, "")
+        : "";
+    const declaredVersion = typeof compilerVersion === "string" ? compilerVersion.trim() : "";
+    const version = declaredVersion && declaredVersion.toLowerCase() !== "unknown"
+        ? declaredVersion
+        : fallbackVersion;
+    if (!version) return {};
+
     let solcSnapshot;
     try {
-        solcSnapshot = await compileInChildProcess(input,compilerVersion);
+        solcSnapshot = await compileInChildProcess(input, version);
     } catch (err) {
         // Se il binario indicato da Etherscan non esiste (es. nightly/versione non pubblicata),
         // ripiego sulla versione ricavata dai pragma del sorgente.
-        const fallbackVersion = typeof solidityVersion === "string"
-            ? solidityVersion.replace(/^soljson-/, "").replace(/\.js$/, "")
-            : "";
-        if (/Not Found/i.test(err.message) && fallbackVersion && fallbackVersion !== compilerVersion) {
-            console.warn(`Binario solc ${compilerVersion} non trovato, riprovo con ${fallbackVersion}`);
+        if (/Not Found/i.test(err.message) && fallbackVersion && fallbackVersion !== version) {
+            console.warn(`Binario solc ${version} non trovato, riprovo con ${fallbackVersion}`);
             try {
                 solcSnapshot = await compileInChildProcess(input, fallbackVersion);
             } catch (err2) {
