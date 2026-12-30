@@ -15,6 +15,20 @@ function prepareStack(trace, afterHash) {
     for (let i = Math.max(0, stack.length - count); i < stack.length; i++) stack[i] = stackWord(stack[i]);
 }
 
+// Erigon may include slots touched by earlier calls in trace.storage. Only
+// the current opcode establishes an access by this frame. For SSTORE take the
+// value being written, even if the snapshot still contains the previous value.
+function recordStorageAccess(frame, trace, next) {
+    if ((trace.op !== "SLOAD" && trace.op !== "SSTORE") || trace.error || !trace.stack?.length) return;
+    const key = stackWord(trace.stack.at(-1)).toLowerCase();
+    const read = trace.op === "SLOAD";
+    (read ? frame.readSlots : frame.writtenSlots).add(key);
+    const snapshot = trace.storage?.[key] ?? trace.storage?.["0x" + key];
+    const value = read ? snapshot ?? (next?.depth === trace.depth ? next.stack?.at(-1) : undefined)
+        : trace.stack.at(-2) ?? snapshot;
+    if (value != null) frame.functionStorage[key] = stackWord(value).toLowerCase();
+}
+
 function memorySlice(words, offsetHex, sizeHex) {
     if (!words?.length) return "";
     const start = parseInt(offsetHex, 16);
@@ -66,4 +80,4 @@ function createShatrace(frame, writes) {
     processFrames({ 1: frame }, writes);
 }
 
-module.exports = { prepareStack, stackWord, memorySlice, processFrames, regroupShatrace, createShatrace };
+module.exports = { prepareStack, stackWord, memorySlice, processFrames, regroupShatrace, createShatrace, recordStorageAccess };

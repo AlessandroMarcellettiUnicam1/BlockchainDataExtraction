@@ -3,7 +3,7 @@ const { searchAbi } = require("../query/query");
 const { saveAbi } = require("../databaseStore");
 const { connectDB } = require("../config/db");
 const { getEventsForCall, parseAbiSafely } = require("./decodingUtils/utils");
-const InputDataDecoder = require("ethereum-input-data-decoder");
+const { decodeCalldata, decodeSignatures, indexDelegates, delegateTargets } = require("./decodingUtils/calldata");
 
 function ensureHexPrefix(value) {
     const stringValue = String(value ?? "");
@@ -36,164 +36,98 @@ async function handleUnverifiedContract(element, web3, metrics, context) {
     delete element.input;
 }
 
-/**
- * 
- * @param {*} element 
- * @param {*} web3 
- * @returns 
- */
+function applyInputs(element, decoded) {
+    element.activity = decoded.method;
+    element.inputs = decoded.inputs.map((value, i) => ({
+        name: decoded.names[i], type: decoded.types[i], value
+    }));
+}
+
 async function tryMethodSignature(element, web3, metrics, context) {
-    // 1. Unify the input source to prevent TypeErrors later
-    const rawInput = element.input || element.inputsCall;
-    
-    // Ignore empty inputs or standard ETH transfers
-    if (!rawInput || rawInput === "0x") {
-        return false; 
-    }
-
-    const methodSignature = rawInput.slice(0, 10);
-    
-    if (methodSignature === "0x00000000") {
-        element.activity = "Transfer*";
-        element.inputs = rawInput;
-        return false;
-    }
-
+    const input = element.input || element.inputsCall;
+    if (!input || input.length < 10) return false;
+    const selector = input.slice(0, 10);
+    if (selector === "0x00000000") return false;
     try {
-        const timeBeforeFourByte = Date.now();
-        const results = context ? await context.signature(methodSignature) : (await axios.get(
-            `https://www.4byte.directory/api/v1/signatures/?hex_signature=${methodSignature}`,
+        const start = Date.now();
+        const results = context ? await context.signature(selector) : (await axios.get(
+            `https://www.4byte.directory/api/v1/signatures/?hex_signature=${selector}`,
             { timeout: 15000 }
         )).data.results;
-        addMetric(metrics, "time_4byteLookupInternal", Date.now() - timeBeforeFourByte);
-
-        if (results && results.length > 0) {
-            // 2. Loop through ALL results. If there's a collision, try decoding 
-            // them one by one until one succeeds without throwing an error.
-            for (let result of results) {
-                const textSignature = result.text_signature;
-                
-                // Split safely: "transfer(address,uint256)" -> ["transfer", "address,uint256)"]
-                const [activity, paramsString] = textSignature.split('(');
-                element.activity = activity;
-                
-                // 3. Handle zero-parameter functions safely
-                const rawParams = paramsString.slice(0, -1);
-                const valueTypes = rawParams ? rawParams.split(',') : [];
-                
-                try {
-                    let tempResult = [];
-                    
-                    if (valueTypes.length > 0) {
-                        const valueDecoded = web3.eth.abi.decodeParameters(
-                            valueTypes,
-                            rawInput.slice(10) // Use unified rawInput safely
-                        );
-                        
-                        // Iterate safely using the length of expected types
-                        for (let i = 0; i < valueTypes.length; i++) {
-                            tempResult.push({
-                                value: valueDecoded[i],
-                                name: valueTypes[i],
-                                type: valueTypes[i]
-                            });
-                        }
-                    }
-                    
-                    element.inputs = tempResult;
-                    return true; // Decoding successful, exit function
-                    
-                } catch (err) {
-                    // Decoding failed (likely a signature collision mismatch).
-                    // Continue to the next result in the loop.
-                    continue; 
-                }
-            }
-            
-            // Fallback if ALL decoding attempts failed but signatures were found
-            if (!element.inputs || element.inputs.length === 0) {
-                element.inputs = rawInput;
-                return true;
-            }
-        }
+        addMetric(metrics, "time_4byteLookupInternal", Date.now() - start);
+        const decoded = decodeSignatures(input, results);
+        if (!decoded) return false;
+        applyInputs(element, decoded);
+        return true;
     } catch (err) {
         if (context) context.lookupFailed = true;
-        console.error(`Error fetching method signature for ${methodSignature}:`, err.message);
-    }
-    
-    return false;
-}
-
-/**
- * 
- * @param {*} element 
- * @param {*} abi 
- * @param {*} web3 
- * @param {*} contractName 
- */
-function decodeInputs(element, abi, web3, contractName, context) {
-    let decoder = context?.decoders.get(abi);
-    if (!decoder) {
-        decoder = new InputDataDecoder(abi);
-        context?.decoders.set(abi, decoder);
-    }
-    const inputData = element.input?element.input:element.inputsCall;
-    const tempResult = decoder.decodeData(inputData);
-
-    // Convert gas values if needed
-    if (element.gas != null && isNaN(Number(element.gas))) {
-        element.gas = web3.utils.hexToNumber(element.gas);
-    }
-    if (element.gasUsed && isNaN(Number(element.gasUsed))) {
-        element.gasUsed = web3.utils.hexToNumber(element.gasUsed);
-    }
-    
-    element.activity = tempResult.method;
-    element.contractCalledName = contractName;
-    element.inputs = tempResult.inputs.map((input, i) => {
-        let value = input;
-        if (input?._isBigNumber) {
-            const number = web3.utils.hexToNumber(input._hex);
-            value = typeof number === "bigint" ? number.toString() : number;
-        }
-        return {
-            name: tempResult.names[i],
-            type: tempResult.types[i],
-            value: value,
-        };
-    });
-}
-
-async function decodeWithAbi(element, contract, web3, metrics, context) {
-    if (!element.input) element.inputsCall = ensureHexPrefix(element.inputsCall);
-    if (contract?.abi) {
-        const start = Date.now();
-        decodeInputs(element, contract.abi, web3, contract.contractName, context);
-        addMetric(metrics, "time_decodeInputsInternal", Date.now() - start);
-    }
-    if (!element.activity) {
-        await handleUnverifiedContract(element, web3, metrics, context);
+        console.error(`Error fetching method signature for ${selector}:`, err.message);
+        return false;
     }
 }
 
-async function handleAbiFromDb(element, response, web3, metrics, context) {
-    let contract = response;
-    const next = element.calls?.[0] || element.possibleImplementation;
-    const historical = next?.type === "DELEGATECALL" && next.from === element.to &&
-        next.input === (element.input || ensureHexPrefix(element.inputsCall)) && next.to;
-    const implementation = historical || response.proxyImplementation;
-    if (String(response.proxy) === "1" && implementation) {
-        const start = Date.now();
-        const address = implementation.toLowerCase();
-        contract = (context ? await context.abi(address) : await searchAbi({ contractAddress: address })) || response;
-        addMetric(metrics, "time_searchAbiInternal", Date.now() - start);
-    }
+function tryAbi(element, contract, metrics, context) {
+    if (!contract?.abi) return false;
     let abi = context?.parsedAbis.get(contract);
     if (abi === undefined) {
         abi = parseAbiSafely(contract.abi);
         context?.parsedAbis.set(contract, abi);
     }
-    await decodeWithAbi(element, { abi, contractName: contract.contractName }, web3, metrics, context);
+    const start = Date.now();
+    const decoded = decodeCalldata(element.input ?? element.inputsCall, abi, context);
+    addMetric(metrics, "time_decodeInputsInternal", Date.now() - start);
+    if (!decoded) return false;
+    element.contractCalledName = contract.contractName;
+    applyInputs(element, decoded);
+    return true;
+}
+
+function trackDelegates(context, calls) {
+    if (!context) return;
+    context.delegates = indexDelegates(calls);
+    // Explorer metadata can miss proxies. Reuse the execution trace for logs
+    // even when a delegate calls a library with different calldata.
+    context.eventTargets = new Map();
+    for (const children of context.delegates.values()) {
+        for (const child of children) {
+            const from = child.from?.toLowerCase();
+            if (!from || child.error) continue;
+            if (!context.eventTargets.has(from)) context.eventTargets.set(from, new Set());
+            context.eventTargets.get(from).add(child.to.toLowerCase());
+        }
+    }
+    // The recursive decoder removes raw inputs after decoding.
+    context.publicTargets = delegateTargets(context.delegates, null, context.publicInput);
+}
+
+async function handleAbiFromDb(element, response, web3, metrics, context) {
+    if (!element.input) element.inputsCall = ensureHexPrefix(element.inputsCall);
+    const input = element.input || element.inputsCall;
+    const index = context?.delegates || indexDelegates([element]);
+    const targets = delegateTargets(index, element, input);
+    if (!targets.length && String(response.proxy) === "1" && response.proxyImplementation) {
+        targets.push(response.proxyImplementation.toLowerCase());
+    }
+    for (const address of targets) {
+        const start = Date.now();
+        let target = context ? await context.abi(address) : await searchAbi({ contractAddress: address });
+        addMetric(metrics, "time_searchAbiInternal", Date.now() - start);
+        // A cached wrapper does not imply its implementation is cached.
+        // Fetch it before falling back to 4byte for the parent call.
+        if (!target && context && context.delegates?.has(element)) {
+            try {
+                target = await fetchContract(address, null, null, metrics, context);
+                if (target?.abi) await saveAbi({ ...target });
+                context.remember(address, target);
+            } catch {
+                context.lookupFailed = true;
+            }
+        }
+        if (tryAbi(element, target, metrics, context)) return;
+    }
+    if (!tryAbi(element, response, metrics, context)) {
+        await handleUnverifiedContract(element, web3, metrics, context);
+    }
 }
 
 async function fetchContract(address, apiKey, endpoint, metrics, context) {
@@ -210,7 +144,7 @@ async function fetchContract(address, apiKey, endpoint, metrics, context) {
         contractName: result?.ContractName,
         abi: parseAbiSafely(result?.ABI),
         proxy: result?.Proxy,
-        proxyImplementation: "",
+        proxyImplementation: result?.Implementation || "",
         sourceCode: result?.SourceCode,
         compilerVersion: result?.CompilerVersion
     };
@@ -240,26 +174,25 @@ async function fetchAndDecodeAbi(element, addressTo, apiKey, endpoint, web3, met
         return handleUnverifiedContract(element, web3, metrics, context);
     }
 
-    const next = isErigon ? element.calls?.[0] : element.possibleImplementation;
     const input = element.input || ensureHexPrefix(element.inputsCall);
-    let target = contract;
-    if (String(contract.proxy) === "1" && next?.type === "DELEGATECALL" && next.to &&
-        next.from === element.to && next.input === input) {
-        target = await fetchContract(next.to, apiKey, endpoint, metrics, context).catch(() => {
+    const [implementation] = delegateTargets(context?.delegates || indexDelegates([element]), element, input);
+    if (String(contract.proxy) === "1" && implementation) {
+        const cached = await context?.abi(implementation);
+        const target = cached || await fetchContract(implementation, apiKey, endpoint, metrics, context).catch(() => {
             if (context) context.lookupFailed = true;
             return null;
         });
         if (target?.abi) {
-            contract.proxyImplementation = target.contractAddress;
-            await saveAbi({ ...target });
-            context?.remember(next.to, target);
+            contract.proxyImplementation = implementation;
+            if (!cached) await saveAbi({ ...target });
+            context?.remember(implementation, target);
         }
     }
 
     // Cache the contract even when this particular selector is missing.
     if (contract.abi) await saveAbi({ ...contract });
     context?.remember(addressTo, contract);
-    await decodeWithAbi(element, target, web3, metrics, context);
+    await handleAbiFromDb(element, contract, web3, metrics, context);
 }
 
 async function decodeCallInput(element, networkData, web3, blockNumber, metrics, isErigon) {
@@ -298,6 +231,7 @@ async function handleAbiFetch(element, addressTo, apiKey, endpoint, web3, metric
  * @returns 
  */
 async function decodeInternalTransaction(internalCalls, smartContract, web3, networkData,transactionHash,blockNumber, metrics) {
+    trackDelegates(networkData.context, internalCalls);
     if (!smartContract) {
         let seenEvent = new Set();
         await connectDB(networkData.networkName);
@@ -441,6 +375,7 @@ async function newDecodedInternalTransaction(transactionHash, smartContract, net
     //TODO: prendo tempo da qui 
     const trace = await debugInternalTransaction(transactionHash, networkData.web3Endpoint, metrics);
     const internalCalls = trace.calls || [];
+    trackDelegates(networkData.context, internalCalls);
     if (networkData.context) networkData.context.callTrace = trace;
     //fino a qui e questo è la debug 
     //Tempo intenral da qui 

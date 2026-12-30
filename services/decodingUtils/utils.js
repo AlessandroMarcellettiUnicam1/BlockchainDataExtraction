@@ -1,4 +1,5 @@
-const InputDataDecoder = require('ethereum-input-data-decoder');
+const { decodeCalldata, exactValue } = require("./calldata");
+const { Interface, getBytes, toUtf8Bytes } = require("ethers");
 const { searchAbi}= require('../../query/query')
 const { Web3 } = require('web3');
 const axios = require("axios");
@@ -7,33 +8,42 @@ const {saveAbi}= require("../../databaseStore")
 const { isDeepStrictEqual } = require("node:util");
 
 const lastTraceByNetwork = new WeakMap();
-/**
- * Decodes the input data of all transactions using the contract ABI.
- *
- * @param {Array} contractTransactions - List of contract transactions.
- */
-function decodeTransactionInputs(tx,contractAbi,web3) {
-    let decoder=null;
-    try{
-        decoder = new InputDataDecoder(contractAbi);
-        tx.inputDecoded = decoder.decodeData(tx.input);
-    }finally{
-        decoder=null;
-    }
+
+function decodeTransactionInputs(tx, contractAbi) {
+    tx.inputDecoded = decodeCalldata(tx.input, parseAbiSafely(contractAbi));
 }
 
-
-/**
- * 
- * @param {*} transactionHash 
- * @param {*} block 
- * @param {*} contractAddress 
- * @param {*} web3 
- * @param {*} contractAbi 
- * @returns 
- */
-
-//TODO basta che giro per gli address dei contratti una volta sola che tanto con il metodo get event prendo tutti gli eventi generati in quella trasazione
+// Event-only extraction and the coordinator's method filter have no call tree.
+// Only follow direct forwarding of this exact calldata, never a library call.
+async function resolveProxyInput(tx, tree, networkData) {
+    if (tx.inputDecoded?.method || !tx.to || !tx.input || tx.input.length < 10) return;
+    const context = networkData.context;
+    let targets = context?.publicTargets;
+    const fallback = getProxyImplementationAddress(tree);
+    if (!targets && (String(tree?.proxy) === "1" || fallback)) {
+        const trace = await getEventTrace(tx.hash, networkData);
+        let path = [];
+        targets = [];
+        while (path.length <= trace.length) {
+            const matches = trace.filter(({ action, traceAddress }) =>
+                action.from?.toLowerCase() === tx.to.toLowerCase() &&
+                action.input?.toLowerCase() === tx.input.toLowerCase() && action.to &&
+                traceAddress?.length === path.length + 1 &&
+                path.every((n, i) => traceAddress[i] === n));
+            if (matches.length !== 1) break;
+            path = matches[0].traceAddress;
+            targets.unshift(matches[0].action.to.toLowerCase());
+        }
+    }
+    for (const address of targets?.length ? targets : fallback ? [fallback] : []) {
+        const { abi } = await loadEventAbi(address, networkData);
+        const decoded = decodeCalldata(tx.input, abi, context);
+        if (decoded) {
+            tx.inputDecoded = decoded;
+            return;
+        }
+    }
+}
 
 function parseAbiSafely(abi) {
     if (!abi || (typeof abi === "string" && abi.includes("Contract source code not verified"))) return null;
@@ -47,21 +57,52 @@ function parseAbiSafely(abi) {
     }
 }
 
+function eventValue(value) {
+    if (Array.isArray(value)) return value.map(eventValue);
+    if (value && typeof value === "object" && "__length__" in value) {
+        return Array.from({ length: value.__length__ }, (_, i) => eventValue(value[i]));
+    }
+    return exactValue(value);
+}
+
 function normalizeEventValues(values) {
     return Object.fromEntries(
         Object.entries(values || {})
             .filter(([key]) => key !== "__length__" && Number.isNaN(Number(key)))
-            .map(([key, value]) => {
-                if (typeof value !== "bigint") return [key, value];
-                const numericValue = Number(value);
-                return [key, Number.isSafeInteger(numericValue) ? numericValue : value.toString()];
-            })
+            .map(([key, value]) => [key, eventValue(value)])
     );
 }
 
-function getEventSignature(web3, eventAbi) {
-    const signature = `${eventAbi.name}(${eventAbi.inputs.map((input) => input.type).join(",")})`;
-    return web3.utils.sha3(signature);
+// Anonymous logs do not carry a signature. Require exactly one ABI entry
+// that reconstructs every topic and the complete data payload.
+function matchAnonymousEvent(events, log) {
+    let matched;
+    for (const event of events) {
+        if (event.inputs.filter(input => input.indexed).length !== log.topics.length) continue;
+        try {
+            const iface = new Interface([event]);
+            const [fragment] = iface.fragments;
+            const result = iface.decodeEventLog(fragment, log.data, log.topics);
+            const encoded = iface.encodeEventLog(fragment, result);
+            if (!isDeepStrictEqual(encoded.topics, log.topics.map(topic => topic.toLowerCase()))) continue;
+            if (encoded.data !== log.data.toLowerCase()) {
+                // Older Solidity versions omit the final padding of a bytes/string
+                // field. Permit only those missing zeros, never a truncated value.
+                const last = event.inputs.findLastIndex(input => !input.indexed);
+                const type = event.inputs[last]?.type;
+                if (type !== "bytes" && type !== "string") continue;
+                const bytes = type === "bytes" ? getBytes(result[last]) : toUtf8Bytes(result[last]);
+                const padding = (32 - bytes.length % 32) % 32;
+                if (encoded.data.length !== log.data.length + 2 * padding ||
+                    encoded.data !== log.data.toLowerCase() + "00".repeat(padding)) continue;
+            }
+            if (matched) return null;
+            // web3.decodeLog returns the entire 32-byte topic for indexed bytes4.
+            const values = event.inputs.map((input, i) => [input.name || i, exactValue(result[i])]);
+            matched = { eventName: event.name, eventValues: Object.fromEntries(values) };
+        } catch { /* Non-canonical data or an irreversible indexed hash. */ }
+    }
+    return matched;
 }
 
 function getProxyImplementationAddress(contractData) {
@@ -134,22 +175,22 @@ async function* resolveEventAbis(transactionHash, contractAddress, networkData) 
     const loaded = new Map([[contractAddress, emitter]]);
     const yielded = new Set();
 
-    if (emitter.isProxy) {
+    const targets = new Set(networkData.context?.eventTargets?.get(contractAddress));
+    if (!targets.size && emitter.isProxy) {
         const trace = await getEventTrace(transactionHash, networkData);
-        const targets = new Set();
         for (const { action } of trace) {
             if (action.from?.toLowerCase() === contractAddress && action.to) {
                 targets.add(action.to.toLowerCase());
             }
         }
-        for (const target of [...targets].reverse()) {
-            if (loaded.has(target)) continue;
-            const info = await loadEventAbi(target, networkData);
-            loaded.set(target, info);
-            if (info.abi) {
-                yielded.add(target);
-                yield info.abi;
-            }
+    }
+    for (const target of [...targets].reverse()) {
+        if (loaded.has(target)) continue;
+        const info = await loadEventAbi(target, networkData);
+        loaded.set(target, info);
+        if (info.abi) {
+            yielded.add(target);
+            yield info.abi;
         }
     }
 
@@ -169,22 +210,29 @@ async function* resolveEventAbis(transactionHash, contractAddress, networkData) 
 }
 
 function decodeReceiptEvents(receiptLogs, abi, web3, decodedByLogIndex) {
-    const eventByTopic = new Map(
-        abi
-            .filter((item) => item.type === "event" && !item.anonymous)
-            .map((eventAbi) => [getEventSignature(web3, eventAbi), eventAbi])
-    );
+    const eventByTopic = new Map();
+    const anonymous = [];
+    for (const entry of abi) {
+        if (entry.type !== "event") continue;
+        if (entry.anonymous) anonymous.push(entry);
+        else {
+            try { eventByTopic.set(web3.eth.abi.encodeEventSignature(entry), entry); }
+            catch { /* Skip malformed entries without losing the remaining logs. */ }
+        }
+    }
 
     for (const log of receiptLogs) {
         if (decodedByLogIndex.has(log.logIndex)) continue;
         const topic0 = log.topics?.[0];
         const eventAbi = eventByTopic.get(topic0);
-        if (!eventAbi) continue;
         try {
-            const decoded = web3.eth.abi.decodeLog(eventAbi.inputs, log.data || "0x", log.topics.slice(1));
-            decodedByLogIndex.set(log.logIndex, {
+            const decoded = eventAbi ? {
                 eventName: eventAbi.name,
-                eventValues: normalizeEventValues(decoded),
+                eventValues: normalizeEventValues(web3.eth.abi.decodeLog(eventAbi.inputs, log.data || "0x", log.topics.slice(1)))
+            } : matchAnonymousEvent(anonymous, log);
+            if (!decoded) continue;
+            decodedByLogIndex.set(log.logIndex, {
+                ...decoded,
                 eventFrom: log.address.toLowerCase(),
                 eventSignature: web3.utils.hexToNumber(log.logIndex).toString()
             });
@@ -246,7 +294,10 @@ async function repairCachedEvents(transactionHash, events, networkData) {
         if (!isRawEvent(event)) return event;
         const address = event.eventFrom.toLowerCase();
         // Legacy placeholders only stored address and topics. Leave ambiguous matches intact.
-        const matches = logs.filter((log) => log.address?.toLowerCase() === address && isDeepStrictEqual(log.topics, event.eventValues));
+        const matches = logs.filter((log) => log.address?.toLowerCase() === address &&
+            (event.logIndex == null || Number(log.logIndex) === event.logIndex) &&
+            (event.eventData == null || log.data === event.eventData) &&
+            isDeepStrictEqual(log.topics, event.eventValues));
         if (matches.length !== 1 || claimed.has(matches[0].logIndex)) return event;
         const { logIndex } = matches[0];
         const decoded = byAddress.get(address).get(logIndex);
@@ -263,13 +314,7 @@ async function getEvents(transactionHash, block, contractAddress, web3, contract
     const parsedAbi = parseAbiSafely(contractAbi);
     if (networkData?.web3Endpoint) {
         const decodedReceiptEvents = await getDecodedReceiptEvents(transactionHash, contractAddress, web3, networkData, parsedAbi);
-        if (decodedReceiptEvents.length > 0) return decodedReceiptEvents;
-        if (networkData.context) {
-            const receipt = await networkData.context.receipt();
-            if (!receipt.logs.some(log => log.address.toLowerCase() === contractAddress.toLowerCase())) return [];
-            // Preserve the ABI fallback for matching logs (e.g. anonymous events).
-            if (parsedAbi) networkData.context.metrics.rpcRequests++;
-        }
+        if (decodedReceiptEvents.length > 0 || networkData.context) return decodedReceiptEvents;
     }
 
     if (!parsedAbi) return [];
@@ -486,49 +531,19 @@ function deepEqual(a, b, seen = new WeakMap()) {
  * @param {Object} inputDecoded - The decoded input data.
  * @returns {Array} - The decoded inputs.
  */
-function decodeInputs(inputDecoded,web3) {
+function decodeInputs(inputDecoded) {
     return inputDecoded.inputs.map((input, i) => {
-        const inputName = Array.isArray(inputDecoded.names[i]) ? inputDecoded.names[i].toString() : inputDecoded.names[i];
-        if (Array.isArray(input)) {
-            const bufferTuple = input.map((val, z) => decodeInput(inputDecoded.types[i].split(",")[z] || inputDecoded.types[i], val,web3));
-            return { inputName, type: inputDecoded.types[i], inputValue: bufferTuple.toString() };
-        } else {
-            return { inputName, type: inputDecoded.types[i], inputValue: decodeInput(inputDecoded.types[i], input,web3) };
-        }
+        const inputName = inputDecoded.names[i]?.toString();
+        const value = exactValue(input);
+        // Keep the existing public tuple/array representation for log consumers.
+        return { inputName, type: inputDecoded.types[i], inputValue: Array.isArray(value) ? value.toString() : value };
     });
-}
-function decodeInput(type, value, web3) {
-    if (value == null) return value;
-
-    if (type === 'uint256') {
-        try {
-            if (value._hex) {
-                return Number(web3.utils.hexToNumber(value._hex));
-            } 
-            else if (typeof value === 'string' && value.startsWith('0x')) {
-                return Number(web3.utils.hexToNumber(value));
-            } 
-            else {
-                return Number(value);
-            }
-        } catch (e) {
-            console.warn(`[decodeInput] Fallita decodifica uint256 per il valore:`, value);
-            return 0; // Fallback per non far crashare l'estrattore
-        }
-    } else if (type === 'string') {
-        return value;
-    } else if (type && type.includes("byte")) {
-        return value;
-    } else if (type && type.includes("address")) {
-        return value;
-    } else {
-        return value;
-    }
 }
 
 module.exports={
     parseAbiSafely,
     decodeTransactionInputs,
+    resolveProxyInput,
     getEvents,
     iterateInternalForEvent,
     decodeInputs,

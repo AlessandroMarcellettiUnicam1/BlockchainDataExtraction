@@ -7,7 +7,7 @@ function coverage(option, implementation = "") {
     const extended = option.internalTransaction == 1;
     const full = option.default != 0;
     return {
-        version: 2, // Receipt gas, per-frame events and sibling-aware Partial call IDs.
+        version: 3, // Exact inputs, historical proxy resolution and frame-local storage.
         duplicateEvents: process.env.DUPLICATE_EVENTS !== "false",
         events: true,
         publicStorage: full && option.internalStorage != 0,
@@ -25,7 +25,7 @@ function covers(saved, wanted) {
         .every(field => !wanted[field] || saved[field]);
 }
 
-// Older documents cannot establish whether gasUsed and event ownership are correct.
+// Older documents may contain rounded amounts or incomplete storage.
 function canReuse(record, wanted) {
     return covers(record?.extractionCoverage, wanted);
 }

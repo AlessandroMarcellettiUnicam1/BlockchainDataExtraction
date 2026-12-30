@@ -54,6 +54,7 @@ function createDecoder({ cache = {}, explorer = {}, logs = [approvalLog], trace 
     const fetched = [];
     const lookedUp = [];
     const dependencies = {
+        "./calldata": require("../services/decodingUtils/calldata"),
         "../../query/query": {
             async searchAbi({ contractAddress }) {
                 lookedUp.push(contractAddress);
@@ -84,6 +85,73 @@ function createDecoder({ cache = {}, explorer = {}, logs = [approvalLog], trace 
     });
     return { ...module.exports, fetched, lookedUp };
 }
+
+test("matches only unambiguous canonical anonymous events without dropping the first topic", async () => {
+    const anonymous = { ...approval, anonymous: true };
+    const log = { ...approvalLog, topics: approvalLog.topics.slice(1) };
+    const decode = async (abi, entry) => {
+        const { getEventsFromInternal } = createDecoder({ cache: { [proxy]: { abi } }, logs: [entry] });
+        return getEventsFromInternal(transactionHash, blockNumber, proxy, network, web3);
+    };
+    assert.deepEqual(await decode([anonymous], log), [expectedApproval]);
+    assert.deepEqual(await decode([anonymous, { ...anonymous, name: "Other" }], log), []);
+    assert.deepEqual(await decode([anonymous], { ...log, data: log.data + "00".repeat(32) }), []);
+});
+
+test("legacy unpadded data preserves the real bytes4 selector and rejects a missing value byte", async () => {
+    const abi = [{ type: "event", name: "LogNote", anonymous: true, inputs: [
+        { name: "sig", type: "bytes4", indexed: true }, { name: "fax", type: "bytes", indexed: false }
+    ] }];
+    const sig = "0x1cff79cd";
+    const entry = {
+        ...approvalLog,
+        topics: [sig.padEnd(66, "0")],
+        data: web3.eth.abi.encodeParameter("bytes", sig).slice(0, -56)
+    };
+    const logs = [entry, { ...entry, logIndex: "0x1a", data: entry.data.slice(0, -2) }];
+    const { getEventsFromInternal } = createDecoder({ cache: { [proxy]: { abi } }, logs });
+    const events = await getEventsFromInternal(transactionHash, blockNumber, proxy, network, web3);
+    assert.equal(events.length, 1);
+    assert.deepEqual(events[0].eventValues, { sig, fax: sig });
+});
+
+test("event-only and function-filter resolution follow the historical forwarding path", async () => {
+    const { Interface } = require("ethers");
+    const iface = new Interface(["function forward(uint256 amount)"]);
+    const abi = JSON.parse(iface.formatJson());
+    const input = iface.encodeFunctionData("forward", [2n ** 200n]);
+    const delegate = (to, traceAddress, data = input) => ({
+        traceAddress, action: { callType: "delegatecall", from: proxy, to, input: data }
+    });
+    const { resolveProxyInput, lookedUp } = createDecoder({
+        cache: { [historicalImplementation]: { abi } },
+        trace: [delegate(intermediate, [0]), delegate(historicalImplementation, [0, 1]), delegate(implementation, [1], "0xabcd")]
+    });
+    const tx = { to: proxy, hash: transactionHash, input };
+    await resolveProxyInput(tx, { proxy: "1", proxyImplementation: implementation }, network);
+    assert.deepEqual(lookedUp, [historicalImplementation]);
+    assert.equal(tx.inputDecoded.method, "forward");
+    assert.deepEqual(tx.inputDecoded.inputs, [(2n ** 200n).toString()]);
+});
+
+test("tuple event signatures use component types and preserve nested integers", async () => {
+    const { Interface } = require("ethers");
+    const iface = new Interface(["event Fill((uint256 amount, int256 offset) info)"]);
+    const abi = JSON.parse(iface.formatJson());
+    const amount = 2n ** 200n;
+    const log = { ...approvalLog, ...iface.encodeEventLog("Fill", [[amount, -1]]) };
+    const { getEventsFromInternal } = createDecoder({ cache: { [proxy]: { abi } }, logs: [log] });
+    const events = await getEventsFromInternal(transactionHash, blockNumber, proxy, network, web3);
+    assert.deepEqual(events[0].eventValues, { info: [amount.toString(), -1] });
+});
+
+test("raw event repair distinguishes identical topics via the receipt index and data", async () => {
+    const second = { ...approvalLog, logIndex: "0x1a", data: web3.eth.abi.encodeParameter("uint256", 3) };
+    const { repairCachedEvents } = createDecoder({ cache: { [proxy]: { abi: [approval] } }, logs: [approvalLog, second] });
+    const raw = { eventName: "undefined", eventFrom: proxy, eventValues: second.topics, logIndex: 26, eventData: second.data };
+    const [fixed] = await repairCachedEvents(transactionHash, [raw], network);
+    assert.equal(fixed.eventValues.amt, 3);
+});
 
 test("falls back to the full explorer proxy chain when tracing is unavailable", async () => {
     const { getEvents, getEventsFromInternal, fetched } = createDecoder({

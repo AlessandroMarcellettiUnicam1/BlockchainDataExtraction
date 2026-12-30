@@ -956,9 +956,11 @@ function getStructMembersByVariable(variable, mainContractCompiled) {
     });
     // le struct annidate non corrispondono a nessuna variabile di primo livello: si cercano per tipo
     if (members.length === 0 && storageTypes[variable.type]?.members) {
-        members = structuredClone(storageTypes[variable.type].members);
+        members = storageTypes[variable.type].members;
     }
-    return members;
+    // Decoding writes absolute slots and values onto members. The cached solc
+    // layout must keep its relative offsets for the next key or call frame.
+    return members.map(member => ({ ...member }));
 }
 
 function getMainContractCompiled(mainContract) {

@@ -23,7 +23,8 @@ function loadModule(path, dependencies) {
     const filename = require.resolve(path);
     const load = compileFunction(readFileSync(filename, "utf8"), ["require", "module", "setTimeout"], { filename });
     const module = { exports: {} };
-    load(name => dependencies[name] ?? require(name), module, callback => callback());
+    const localRequire = require("node:module").createRequire(filename);
+    load(name => dependencies[name] ?? localRequire(name), module, callback => callback());
     return module.exports;
 }
 
@@ -71,6 +72,7 @@ function assertSell(element) {
     assert.equal(element.contractCalledName, delegate.ContractName);
     assert.equal(element.activity, "executeSell");
     assert.deepEqual(element.inputs.map(i => i.name), ["seller", "buyer", "data"]);
+    assert.equal(element.inputs[0].value, proxy.slice(2));
     assert.equal(element.inputs[2].value, "0xabcd");
 }
 
@@ -106,6 +108,27 @@ test("a proxy and its implementation are cached separately and decode with the i
     assert.deepEqual(requests, [proxy, address]);
     assert.deepEqual(signatures, []);
     for (const element of [...calls, child]) assertSell(element);
+});
+
+test("a cached proxy can fetch a missing implementation before decoding the parent", async () => {
+    const { handleAbiFromDb, cache, signatures } = createDecoder();
+    const parent = call(sell, proxy);
+    const child = { ...call(sell), type: "DELEGATECALL", from: proxy };
+    const context = {
+        delegates: new Map([[parent, [child]]]),
+        parsedAbis: new WeakMap(),
+        decoders: new Map(),
+        abi: async key => cache.get(key),
+        source: async key => {
+            assert.equal(key, address);
+            return delegate;
+        },
+        remember: (key, value) => cache.set(key, value)
+    };
+    await handleAbiFromDb(parent, { abi: [{ type: 'fallback' }], proxy: "1" }, web3, {}, context);
+    assertSell(parent);
+    assert.ok(cache.has(address));
+    assert.deepEqual(signatures, []);
 });
 
 test("empty, malformed and unverified ABIs fall back without being cached", async () => {

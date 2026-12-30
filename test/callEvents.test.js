@@ -26,6 +26,7 @@ test("Partial resumes the parent counter after nested calls and counts calls wit
         [1, "CALL"], [2, "CALL"], [2, "LOG1"], [2, "RETURN"], [1, "POP", "1"], [1, "LOG1"]
     ]);
     assert.deepEqual(internalCalls.map(call => call.callId), ["0_1", "0_2", "0_2_1", "0_2_2", "0_3", "0_3_1"]);
+    assert.equal(internalCalls[2].from, address);
     assert.deepEqual(ownersFor(logs).map(call => call?.callId), ["0_2_1", "0_3", undefined]);
     assert.equal(ownersFor([{ ...log, address: "0xff" }, log, log]), null);
     assert.equal(ownersFor([log, { ...log, topics: ["0xdef"] }, log]), null);

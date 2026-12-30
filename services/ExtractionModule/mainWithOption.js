@@ -1,7 +1,7 @@
 require("dotenv").config();
 const mongoose = require("mongoose");
 const { getCompiledData, getContractCodeEtherscan } = require("../contractUtils/utils");
-const { repairCachedEvents, decodeTransactionInputs } = require("../decodingUtils/utils");
+const { repairCachedEvents, decodeTransactionInputs, resolveProxyInput } = require("../decodingUtils/utils");
 const { searchAbi } = require("../../query/query");
 const { connectDB } = require("../../config/db");
 const { saveExtractionMetrics, saveCompiledContractData, saveAbi } = require("../../databaseStore");
@@ -125,6 +125,7 @@ async function getAllTransactions(oldParams, newParams, returnInMemory = false) 
                 metrics.time_contractPreparation = performance.now() - start;
                 if (functions?.length) {
                     if (tx.input !== "0x" && tree.contractAbi) decodeTransactionInputs(tx, tree.contractAbi);
+                    await resolveProxyInput(tx, tree, networkData);
                     const method = tx.input === "0x" ? "Transfer" : tx.inputDecoded?.method || tx.input?.slice(0, 10);
                     if (!functions.includes(method)) return;
                 }

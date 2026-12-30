@@ -4,14 +4,14 @@ const calls = new Set(["CALL", "CALLCODE", "DELEGATECALL", "STATICCALL", "CREATE
 
 // Partial keeps calls flat. Track the active path separately so returning to a
 // parent resumes its sibling counter, even when a call did not enter EVM code.
-function createPartialCalls() {
+function createPartialCalls(publicAddress) {
     const internalCalls = [];
     const frames = [];
     const emissions = [];
 
     function observe(trace, next) {
         const { depth, op, stack } = trace;
-        const frame = frames[depth] ??= { id: "0", children: 0, firstLog: 0 };
+        const frame = frames[depth] ??= { id: "0", children: 0, firstLog: 0, emitter: publicAddress };
         if (calls.has(op)) {
             const id = frame.id + "_" + ++frame.children;
             let call;
@@ -20,7 +20,7 @@ function createPartialCalls() {
             if (!op.startsWith("CREATE")) {
                 const offset = op === "CALL" || op === "CALLCODE" ? 4 : 3;
                 call = {
-                    callId: id, callType: op, depth,
+                    callId: id, callType: op, depth, from: frame.emitter,
                     gas: parseInt(stack.at(-1), 16),
                     to: "0x" + stack.at(-2).slice(-40),
                     inputsCall: memorySlice(trace.memory, stack.at(-offset), stack.at(-offset - 1))

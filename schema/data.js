@@ -17,6 +17,8 @@ const storageStateSchema = new mongoose.Schema({
 const eventSchema = new mongoose.Schema({
     eventName: {type: String},
     eventValues: {type: mongoose.Schema.Types.Mixed},
+    logIndex: {type: Number},
+    eventData: {type: String},
     eventFrom:{type:String}
 }, { _id : false });
 

@@ -1,15 +1,13 @@
 const { createContext } = require("./transactionContext");
 const { createPartialCalls, tracerLogOwners } = require("./callEvents");
 const { needsTrace, collectionFor } = require("./coverage");
-const { prepareStack, stackWord, memorySlice, processFrames, regroupShatrace, createShatrace } = require("./storageFrames");
+const { prepareStack, stackWord, memorySlice, processFrames, regroupShatrace, createShatrace, recordStorageAccess } = require("./storageFrames");
 const { connectDB } = require("../../config/db");
 require('dotenv').config();
 const JSONStream = require("JSONStream");
 const {getContractTree}=require("../contractUtils/utils")
 // Import necessary modules that were missing
 const { Web3 } = require('web3');
-
-const InputDataDecoder = require('ethereum-input-data-decoder');
 
 const { decodeInternalTransaction,newDecodedInternalTransaction } = require('../decodeInternalTransaction');
 const { getTransactionReceipt, receiptGasUsed } = require('../Erigon/erigonApi');
@@ -18,7 +16,7 @@ const { saveTransaction } = require("../../databaseStore");
 const traceDebug = require("../debugUtils/traceDebug");
 const {searchAbi} = require("../../query/query")
 const {saveAbi}=require("../../databaseStore")
-const {decodeTransactionInputs,getEvents,decodeInputs,getEventFromErigon,getEventsFromInternal} = require('../decodingUtils/utils')
+const {decodeTransactionInputs,resolveProxyInput,getEvents,decodeInputs,getEventFromErigon,getEventsFromInternal} = require('../decodingUtils/utils')
 
 
 const https = require('https');
@@ -113,7 +111,7 @@ function decodeInput(tx,contractTree){
         tx.methodId = "Transfer";
     } else {
         tx.rawMethodId = tx.input?.slice(0, 10);
-        if (hasUsableAbi(contractTree?.contractAbi)) {
+        if (!tx.inputDecoded?.method && hasUsableAbi(contractTree?.contractAbi)) {
             try {
                 decodeTransactionInputs(tx, contractTree.contractAbi);
             } catch (err) {
@@ -229,7 +227,7 @@ async function createTransactionLog(
     timestamp: tx.timeStamp
       ? new Date(tx.timeStamp * 1000).toISOString()
       : new Date().toISOString(),
-    inputs: tx.inputDecoded ? decodeInputs(tx.inputDecoded, web3) : [],
+    inputs: tx.inputDecoded ? decodeInputs(tx.inputDecoded) : [],
     value: tx.value,
     storageState: [],
     internalTxs: [],
@@ -283,58 +281,18 @@ async function createTransactionLog(
       };
       transactionLog.finalShaTraces = undefined;
       transactionLog.functionStorage = undefined;
-      const methodIdFallback = tx.methodId || tx.rawMethodId || (tx.input && tx.input !== "0x" ? tx.input.slice(0, 10) : null);
-      const sameAddress = (left, right) => left && right && left.toLowerCase() === right.toLowerCase();
-      const proxyDelegateCall = transactionLog.internalTxs?.find((internalTx) =>
-        (internalTx?.callType === "DELEGATECALL" || internalTx?.type === "DELEGATECALL") &&
-        internalTx?.to &&
-        tx?.to &&
-        (!internalTx.from || sameAddress(internalTx.from, tx.to)) &&
-        !sameAddress(internalTx.to, tx.to)
-      );
-      const functionNameIsOnlyMethodId = typeof transactionLog.functionName === "string" && /^0x[0-9a-fA-F]{8}$/.test(transactionLog.functionName);
-      const functionNameNeedsDecode = transactionLog.functionName == null || functionNameIsOnlyMethodId;
-
-      if (functionNameNeedsDecode && proxyDelegateCall) {
-        const query = { contractAddress: proxyDelegateCall.to.toLowerCase() };
-        const response = await networkData.context.abi(query.contractAddress);
-        if (hasUsableAbi(response?.abi)) {
-          if (contractTree) {
-            storeAbi.proxy = "1";
-            storeAbi.proxyImplementation = query.contractAddress;
-          }
-          try {
-            const decoder = new InputDataDecoder(response.abi);
-            const tempResult = decoder.decodeData(tx.input);
-            transactionLog.functionName = tempResult.method || methodIdFallback;
-            if (transactionLog.inputs.length < 1) {
-              transactionLog.inputs = tempResult.inputs.map((input, i) => {
-                let value = input;
-                if (input._isBigNumber) {
-                  value = Number(web3.utils.hexToNumber(input._hex));
-                }
-                return {
-                  inputName: tempResult.names[i],
-                  type: tempResult.types[i],
-                  inputValue: value,
-                };
-              });
-            }
-          } catch (err) {
-            console.log("Proxy implementation decode failed, using method id fallback: " + err.message);
-          }
-        }
-      }
-      if ((transactionLog.functionName == null || /^0x[0-9a-fA-F]{8}$/.test(transactionLog.functionName)) && methodIdFallback) {
-        transactionLog.functionName = methodIdFallback;
-      }
-      if (contractTree && (!networkData.saveOptions?.prepared || storeAbi.proxyImplementation)) {
+      if (contractTree && !networkData.saveOptions?.prepared) {
         const startAbi = performance.now();
         await saveAbi(storeAbi);
         timePerformance.time_saveAbi = performance.now() - startAbi;
       }
     }
-    //TODO: tempo eventi
+    // Replace both method and arguments, including in event-only extraction.
+    if (!tx.inputDecoded?.method && tx.input !== "0x") {
+      await resolveProxyInput(tx, contractTree, networkData);
+      transactionLog.functionName = tx.inputDecoded?.method || tx.rawMethodId;
+      transactionLog.inputs = tx.inputDecoded ? decodeInputs(tx.inputDecoded) : [];
+    }
     const t5 = performance.now();
     console.log(
       `[${new Date().toISOString()}, DEBUG-5] Inizio recupero eventi (getEventForTransaction)...`,
@@ -425,7 +383,8 @@ async function getEventForTransaction(transactionLog, hash, blockNumber, contrac
             for (const event of events) decoded.set(event.eventSignature, event);
         }
         const event = decoded.get(String(Number(log.logIndex))) ??
-            { eventName: "undefined", eventValues: log.topics, eventFrom: address };
+            { eventName: "undefined", eventValues: log.topics, eventFrom: address,
+                logIndex: Number(log.logIndex), eventData: log.data };
         const owner = owners?.[i];
         if (owner) (owner.events ??= []).push(event);
         if (!owner || process.env.DUPLICATE_EVENTS !== "false") transactionLog.events.push(event);
@@ -540,21 +499,7 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
                 frame: enteredFrame
             });
         }
-        // Storage e SSTORE vanno raccolti fuori dalla catena if/else: SLOAD e SSTORE seguono
-        // spesso un KECCAK256 e verrebbero assorbiti dal ramo che ne legge il risultato.
-        if (trace.op === "SLOAD" || trace.op === "SSTORE") {
-            Object.assign(
-                mapForStorage[currentIndex].functionStorage,
-                normalizeStorageEntries(trace.storage)
-            );
-            // in cima allo stack (già normalizzato a 64 caratteri senza 0x) c'è lo slot
-            // sia per SLOAD sia per SSTORE: trace.storage da solo non distingue letture e scritture
-            const accessedSlot = trace.stack?.[trace.stack.length - 1];
-            if (accessedSlot) {
-                const frame = mapForStorage[currentIndex];
-                (trace.op === "SLOAD" ? frame.readSlots : frame.writtenSlots).add(accessedSlot.toLowerCase());
-            }
-        }
+        recordStorageAccess(mapForStorage[currentIndex], trace, nextTrace);
         if (trace.op === "SSTORE") {
             if (traceDebug.enabled) sstoreOptimization.push(trace.stack);
             sstoreBuffer.push(trace.stack[trace.stack.length - 1]);
@@ -572,12 +517,6 @@ async function getTraceStorageFromErigon(httpStream, networkData,functionName,tr
             
                 mapForStorage[currentIndex].trackBuffer.push({ hexKey, hexStorageIndex });
            }
-        } else if (trace.op === "STOP" || trace.op === "RETURN") {
-            Object.assign(
-                mapForStorage[currentIndex].functionStorage,
-                normalizeStorageEntries(trace.storage)
-            );
-            
         } else if (trace.pc === (bufferPC + 1)) {
             bufferPC = -10;
             const lastIdx = mapForStorage[currentIndex].trackBuffer.length - 1;
@@ -717,7 +656,7 @@ async function getTraceStorageInputStream(
   let bufferPC = -10;
   let sstoreBuffer = [];
   let sstoreOptimization = [];
-  const partial = createPartialCalls();
+  const partial = createPartialCalls(networkData.context?.publicAddress);
   const { internalCalls } = partial;
   let keccakBeforeAdd = {};
   let finalShaTraces = [];
@@ -748,21 +687,10 @@ async function getTraceStorageInputStream(
     partial.observe(trace, nextTrace);
     const currentIndex = getOrCreateIndexForDepth(trace.depth);
 
-    // fuori dalla catena if/else, che assorbirebbe un SSTORE subito dopo un KECCAK256.
-    // In cima allo stack (già normalizzato a 64 caratteri senza 0x) c'è lo slot sia per SLOAD sia per SSTORE.
-    if ((trace.op === "SLOAD" || trace.op === "SSTORE") && trace.stack?.length) {
-      const frame = mapForStorage[currentIndex];
-      (trace.op === "SLOAD" ? frame.readSlots : frame.writtenSlots).add(
-        trace.stack[trace.stack.length - 1].toLowerCase(),
-      );
-    }
-
-    if (trace.op === "SSTORE" || trace.op === "SLOAD") {
-      Object.assign(mapForStorage[currentIndex].functionStorage, normalizeStorageEntries(trace.storage));
-      if (trace.op === "SSTORE") {
-        if (traceDebug.enabled) sstoreOptimization.push(trace.stack);
-        sstoreBuffer.push(trace.stack[trace.stack.length - 1]);
-      }
+    recordStorageAccess(mapForStorage[currentIndex], trace, nextTrace);
+    if (trace.op === "SSTORE") {
+      if (traceDebug.enabled) sstoreOptimization.push(trace.stack);
+      sstoreBuffer.push(trace.stack.at(-1));
     }
 
     if (trace.op === "KECCAK256") {
@@ -777,9 +705,6 @@ async function getTraceStorageInputStream(
       const hexStorageIndex = memoryWord(safeMemory, storageIndexLocation);
 
       mapForStorage[currentIndex].trackBuffer.push({ hexKey, hexStorageIndex });
-    } else if (trace.op === "STOP" || trace.op === "RETURN") {
-      Object.assign(mapForStorage[currentIndex].functionStorage, normalizeStorageEntries(trace.storage));
-      if (trace.op === "STOP") depthToIndexMap.delete(trace.depth);
     } else if (trace.pc === bufferPC + 1) {
       bufferPC = -10;
       const lastIdx = mapForStorage[currentIndex].trackBuffer.length - 1;
@@ -1022,6 +947,8 @@ async function executeJob(data, provider) {
     const context = createContext(tx.hash, timePerformance, searchAbi, provider,
         () => getTransactionReceipt(tx.hash, networkData), tx.receipt);
     context.network = networkData.networkName;
+    context.publicInput = tx.input;
+    context.publicAddress = tx.to?.toLowerCase();
     context.block = Number(tx.blockNumber);
     context.timestamp = Number(tx.timeStamp ?? tx.timestamp);
     networkData.context = context;
@@ -1098,22 +1025,3 @@ module.exports = {
     assignStorageToTheInternal,
     decodeInteralTxsStorage
 }
-
-/**
- * Normalizes a debug_traceTransaction storage map so that keys and values
- * are always bare 64-char hex (no "0x" prefix), matching how contentSlot
- * and hexKey/hexStorageIndex are generated everywhere else in the codebase.
- */
-function normalizeStorageEntries(rawStorage) {
-    const normalized = {};
-    for (const slot in rawStorage) {
-        const cleanSlot = stackWord(slot).toLowerCase();
-        let value = rawStorage[slot];
-        if (typeof value === "string" && value.startsWith("0x")) {
-            value = value.slice(2);
-        }
-        normalized[cleanSlot] = value;
-    }
-    return normalized;
-}
-

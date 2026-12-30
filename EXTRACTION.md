@@ -38,7 +38,13 @@ La ricerca usa pagine da 1.000 trace in intervalli disgiunti da 10.000 blocchi. 
 
 Il primo avvio di un'estrazione crea, se assente, l'indice non univoco su `ContractData.contractAddress`. I documenti delle transazioni includono `extractionCoverage` per distinguere le modalità, la revisione e le estrazioni parziali. La ricerca usa la stessa collection della scrittura. Quando viene richiesta una copertura maggiore il worker può aggiornare il documento esistente, conservandone l'identificativo. Un risultato parziale o una revisione ormai superata non sostituiscono il documento precedente.
 
-La versione 2 di `extractionCoverage` identifica le estrazioni con gas, eventi e identificativi corretti. Per aggiornare i dati storici, rieseguire l'estrazione sullo stesso intervallo con la stessa modalità o una più completa. I vecchi documenti e i checkpoint precedenti vengono esclusi dalla cache. Gli aggiornamenti riusciti mantengono gli `_id`. Le estrazioni che restituiscono i dati in memoria, quelle con sorgenti caricati e quelle in debug ripartono sempre dall'intervallo richiesto.
+La versione 3 di `extractionCoverage` include la correzione degli input, degli eventi e dello storage per singola chiamata. Per aggiornare i dati storici, rieseguire l'estrazione sullo stesso intervallo con la stessa modalità o una più completa. I vecchi documenti e i checkpoint precedenti vengono esclusi dalla cache. Gli aggiornamenti riusciti mantengono gli `_id`. Le estrazioni che restituiscono i dati in memoria, quelle con sorgenti caricati e quelle in debug ripartono sempre dall'intervallo richiesto.
+
+Gli interi degli argomenti ABI e degli eventi oltre l'intervallo sicuro di JavaScript sono stringhe decimali. Per risolvere un proxy il decoder segue le deleghe con lo stesso input nella singola esecuzione. Nel filtro per funzione e in modalità Events può usare `trace_transaction` se manca l'albero delle chiamate. Una firma di 4byte viene usata solo quando una singola candidata riproduce esattamente i dati. Un selettore sconosciuto resta in esadecimale.
+
+I log senza ABI utilizzabile mantengono i topic in `eventValues`, i dati originali in `eventData` e la posizione nella receipt in `logIndex`. Gli eventi anonimi vengono accettati solo se una singola descrizione dell'ABI riproduce i dati e i topic. Il decoder tollera l'assenza del solo riempimento finale di `bytes` o `string` nei vecchi contratti.
+
+Lo storage registra solo gli slot toccati da SLOAD o SSTORE nel frame. Una scrittura mostra l'operando di SSTORE, anche se la transazione termina con un revert. Questi dati descrivono l'esecuzione e possono differire dallo stato persistente dopo la transazione.
 
 `ExtractionCheckpoints` registra il blocco successivo all'ultimo intervallo completato senza errori per la stessa configurazione. Il checkpoint viene rimosso dopo il completamento. I report di una ripresa indicano il blocco di ripartenza e contengono le operazioni di quella esecuzione.
 
