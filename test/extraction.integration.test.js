@@ -21,11 +21,15 @@ test("RPC -> two persistent workers -> Mongo, cached hits, upgrades and recovery
     let called = 0;
     let storageTarget;
     let unverifiedTarget;
+    let repeatCalls = false;
     const topic = Web3.utils.keccak256("Seen()");
+    const rootLog = { address: target, topics: [topic], data: "0x", logIndex: "0x1" };
+    const tracedRootLog = { ...rootLog, index: rootLog.logIndex, position: "0x2" };
     const trace = [
         { depth: 1, pc: 0, op: "SLOAD", stack: ["0x0"], storage: { "00": "01" } },
         { depth: 1, pc: 1, op: "CALL", stack: ["0","0","0","4","100"], memory: [] },
-        { depth: 1, pc: 2, op: "STOP", stack: [] }
+        { depth: 1, pc: 2, op: "LOG1", stack: [topic, "0", "0"] },
+        { depth: 1, pc: 3, op: "STOP", stack: [] }
     ];
     function reply({ id, method, params }) {
         counts[method] = (counts[method] || 0) + 1;
@@ -43,15 +47,22 @@ test("RPC -> two persistent workers -> Mongo, cached hits, upgrades and recovery
         } else if (method === "eth_getBlockByHash") {
             result = { hash: block, timestamp: "0x655f4897" };
         } else if (method === "eth_getTransactionReceipt") {
-            result = { status: "0x1", logs: [{ address: target, topics: [topic], data: "0x", logIndex: "0x1" }] };
+            const log = repeatCalls ? { ...rootLog, address: storageTarget } : rootLog;
+            result = { transactionHash: params[0], blockHash: block, status: "0x1", gasUsed: "0x5208", logs: [log] };
         } else if (method === "debug_traceTransaction" && params[1].tracer === "callTracer") {
+            assert.equal(params[1].tracerConfig.withLog, true);
             called++;
             const call = { type: "STATICCALL", from: target, to: identity, gas: "0x20", gasUsed: "0x1", input: "0x1234" };
+            if (repeatCalls) {
+                const read = { ...call, to: storageTarget, input: "0x" };
+                const write = { ...read, type: "CALL", logs: [{ ...tracedRootLog, address: storageTarget, position: "0x0" }] };
+                return { jsonrpc: "2.0", id, result: { calls: [read, read, write] } };
+            }
             if (unverifiedTarget) {
                 const child = { ...call, to: unverifiedTarget, input: "0x" };
-                return { jsonrpc: "2.0", id, result: { calls: [child, child] } };
+                return { jsonrpc: "2.0", id, result: { calls: [child, child], logs: [tracedRootLog] } };
             }
-            result = { calls: storageTarget
+            result = { logs: [tracedRootLog], calls: storageTarget
                 ? [{ ...call, to: storageTarget, type: "CALL", input: "0x" }]
                 : [call, call] };
         } else if (method === "debug_traceTransaction" && params[1].enableMemory) {
@@ -98,6 +109,7 @@ test("RPC -> two persistent workers -> Mongo, cached hits, upgrades and recovery
     const run = (inMemory = false) => getAllTransactions(null, params, inMemory);
     const results = await run(true);
     assert.deepEqual(results.map(item => item.log.transactionHash), [1,2,3,4].map(hash));
+    assert.ok(results.every(item => item.log.gasUsed === 21000));
     assert.equal(counts.eth_getTransactionReceipt, 4);
     assert.equal(counts.debug_traceTransaction, undefined);
     assert.equal(counts.explorer, 1);
@@ -153,6 +165,7 @@ test("RPC -> two persistent workers -> Mongo, cached hits, upgrades and recovery
     const partial = await run(true);
     assert.equal(partial.length, 4);
     assert.ok(partial.every(item => item.metrics.traceBytes && item.log.internalTxs.length === 2));
+    for (const { log } of partial) assert.deepEqual(log.internalTxs.map(call => call.callId), ["0_1", "0_2"]);
     assert.ok(partial.every(item => item.log.storageState[0].variableValue === "42"));
     assert.equal(counts.eth_getTransactionReceipt, 20);
     params.toBlock = 10001;
@@ -213,6 +226,57 @@ test("RPC -> two persistent workers -> Mongo, cached hits, upgrades and recovery
     assert.equal(unknown.reduce((sum, item) => sum + item.metrics.etherscanRequests, 0), 1);
     assert.ok(unknown.every(item => item.metrics.abiCacheHits >= 1));
     assert.equal(await contracts.countDocuments({ contractAddress: unverifiedTarget }), 0);
+
+    // Two reads and a write at the same address. Only the write emits a log.
+    start = 50;
+    repeatCalls = true;
+    trace.splice(0, trace.length,
+        ...["STATICCALL", "STATICCALL", "CALL"].map((op, pc) => ({
+            depth: 1, pc, op, stack: ["0","0","0",storageTarget,"100"], memory: []
+        })),
+        { depth: 2, pc: 0, op: "LOG1", stack: [topic, "0", "0"] },
+        { depth: 2, pc: 1, op: "STOP", stack: [] },
+        { depth: 1, pc: 3, op: "POP", stack: ["0x1"] });
+    for (const internalTransaction of [0, 1]) {
+        params.option = { default: 1, internalTransaction, internalStorage: 1 };
+        const repeated = await run(true);
+        assert.equal(repeated.length, 4);
+        for (const { log } of repeated) {
+            assert.deepEqual(log.events, []);
+            assert.deepEqual(log.internalTxs.map(call => call.callId), ["0_1", "0_2", "0_3"]);
+            assert.deepEqual(log.internalTxs.map(call => call.events.map(e => e.eventName)), [[], [], ["Seen"]]);
+        }
+    }
+    // A legacy Extended document must survive a less detailed Partial extraction.
+    await coll.updateOne({ transactionHash: hash(50) }, { $unset: { extractionCoverage: "" } });
+    params.option.internalTransaction = 0;
+    await run();
+    const richer = await coll.findOne({ transactionHash: hash(50) });
+    assert.equal(richer.internalTxs[2].type, "CALL");
+    assert.equal(richer.internalTxs[2].events[0].eventName, "Seen");
+    repeatCalls = false;
+
+    // A gas filter must use the receipt before dispatch, and pass it on to the worker.
+    start = 60;
+    params.option = { default: 0 };
+    params.filters = { gasUsed: [21000, 21000] };
+    const beforeFilter = counts.eth_getTransactionReceipt;
+    const filtered = await run(true);
+    assert.equal(filtered.length, 4);
+    assert.ok(filtered.every(item => item.log.gasUsed === 21000));
+    assert.equal(counts.eth_getTransactionReceipt - beforeFilter, 4);
+    params.filters = { gasUsed: [65536, 65536] };
+    assert.deepEqual(await run(true), []);
+
+    // A pre-fix document must be refreshed once, preserving its id.
+    params.filters = {};
+    const stale = await coll.findOne({ transactionHash: hash(60) });
+    await coll.updateOne({ _id: stale._id }, { $unset: { "extractionCoverage.version": "" }, $set: { gasUsed: 65536 } });
+    const beforeRefresh = counts.eth_getTransactionReceipt;
+    await run();
+    await run();
+    assert.equal(counts.eth_getTransactionReceipt - beforeRefresh, 1);
+    assert.equal((await coll.findOne({ _id: stale._id })).gasUsed, 21000);
 
     const legacy = { contractAddress: target, implementationContractAddress: target, network: "Mainnet",
         fromBlock: 1, toBlock: 1, filters: {}, option: { default: 0, internalTransaction: 1 } };

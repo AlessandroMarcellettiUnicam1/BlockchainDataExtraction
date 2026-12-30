@@ -320,7 +320,17 @@ async function rpcBatch(url, method, params, metrics = {}, post = axios.post) {
     return results;
 }
 
-async function fetchTransactions(traces, networkData, timestampCache, metrics = {}) {
+function receiptGasUsed(receipt, hash, blockHash) {
+    const gas = receipt?.gasUsed;
+    if (gas == null || gas === "" || !Number.isSafeInteger(Number(gas)) || Number(gas) < 0 ||
+        (receipt.transactionHash && receipt.transactionHash !== hash) ||
+        (blockHash && receipt.blockHash && receipt.blockHash !== blockHash)) {
+        throw new Error("Missing gasUsed or inconsistent receipt for " + hash);
+    }
+    return Number(gas);
+}
+
+async function fetchTransactions(traces, networkData, timestampCache, metrics = {}, prefetchGas = true) {
     const url = networkData.web3Endpoint;
     const start = performance.now();
     const txs = await rpcBatch(url, "eth_getTransactionByHash", traces.map(t => [t.transactionHash]), metrics);
@@ -333,16 +343,18 @@ async function fetchTransactions(traces, networkData, timestampCache, metrics = 
         timestampCache.set(block.hash, block.timestamp);
     });
     metrics.time_fetchBlocks = (metrics.time_fetchBlocks || 0) + performance.now() - blockStart;
-    const creations = txs.filter(tx => !tx.to);
-    const receipts = await rpcBatch(url, "eth_getTransactionReceipt", creations.map(tx => [tx.hash]), metrics);
-    const byCreation = new Map(creations.map((tx, i) => [tx.hash, receipts[i]]));
+    // The worker normally loads the receipt. Only filters and contract creations need it earlier.
+    const needsReceipt = prefetchGas ? txs : txs.filter(tx => !tx.to);
+    const receipts = await rpcBatch(url, "eth_getTransactionReceipt", needsReceipt.map(tx => [tx.hash]), metrics);
+    const byHash = new Map(needsReceipt.map((tx, i) => [tx.hash, receipts[i]]));
     return txs.map((tx, index) => {
         const { transactionHash, blockHash } = traces[index];
         if (tx.hash !== transactionHash || tx.blockHash !== blockHash) throw new Error("Inconsistent trace for " + transactionHash);
+        const receipt = byHash.get(transactionHash);
         return {
-            hash: transactionHash, from: tx.from, to: tx.to || byCreation.get(tx.hash)?.contractAddress,
-            creationReceipt: byCreation.get(tx.hash),
-            value: tx.value, gasUsed: tx.gas, gasPrice: tx.gasPrice, input: tx.input,
+            hash: transactionHash, blockHash, from: tx.from, to: tx.to || receipt?.contractAddress,
+            receipt, gasUsed: receipt && receiptGasUsed(receipt, transactionHash, blockHash),
+            value: tx.value, gasPrice: tx.gasPrice, input: tx.input,
             blockNumber: tx.blockNumber, timestamp: timestampCache.get(blockHash)
         };
     });
@@ -367,5 +379,5 @@ module.exports={
     debugTransactionErigonStreaming,
     buildTransactionHierarchy,
     tracePages, fetchTransactions, rpcBatch,
-    getTransactionReceipt
+    getTransactionReceipt, receiptGasUsed
 }

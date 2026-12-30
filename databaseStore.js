@@ -50,6 +50,8 @@ async function saveTransaction(data, contractAddress, options = {}) {
             // when a layout is unavailable or the new run did not request internal storage.
             if (!fields.storageState?.length) filter["storageState.0"] = { $exists: false };
             if (!fields.internalTxs?.length) filter["internalTxs.0"] = { $exists: false };
+            // Pre-versioned Extended calls use 'type'. Partial calls only have 'callType'.
+            if (!coverage?.extended) filter["internalTxs.type"] = { $exists: false };
             if (!coverage?.internalStorage) filter["internalTxs.storageState.0"] = { $exists: false };
             const update = { $set: fields };
             if (!fields.revertReason) update.$unset = { revertReason: "" };

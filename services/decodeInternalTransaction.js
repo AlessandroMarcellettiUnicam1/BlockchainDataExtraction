@@ -300,7 +300,6 @@ async function handleAbiFetch(element, addressTo, apiKey, endpoint, web3, metric
 async function decodeInternalTransaction(internalCalls, smartContract, web3, networkData,transactionHash,blockNumber, metrics) {
     if (!smartContract) {
         let seenEvent = new Set();
-        if (networkData.context) networkData.context.assignedEvents = [];
         await connectDB(networkData.networkName);
         for (const element of internalCalls) {
             element.events=[];
@@ -310,13 +309,14 @@ async function decodeInternalTransaction(internalCalls, smartContract, web3, net
                 continue;
             }
             await decodeCallInput(element, networkData, web3, blockNumber, metrics, false);
+            // Extraction assigns events in receipt order once all calls are known.
+            if (networkData.context) continue;
             const timeBeforeInternalEvents = Date.now();
             let eventsOfTheInternal=await getEventsForCall(transactionHash,blockNumber,element,networkData,web3);
             addMetric(metrics, "time_getEventsInternal", Date.now() - timeBeforeInternalEvents);
             eventsOfTheInternal.forEach((event)=>{
                 if (!seenEvent.has(event.eventSignature)) {
                     element.events.push(event);
-                    networkData.context?.assignedEvents?.push(event);
                     seenEvent.add(event.eventSignature)
                 }
             })
@@ -346,8 +346,6 @@ async function decodeInternalRecursive(internalCalls, smartContract, networkData
         element.events=[];
         const addressTo = element.to;
         if (!addressTo) {
-            // Keep the original fallback-to-from traversal for destinationless calls.
-            if (networkData.context) networkData.context.assignedEvents = undefined;
             element.callId = callId + "_" + idDepth;
             element.depth = depth;
             idDepth++;
@@ -369,14 +367,13 @@ async function decodeInternalRecursive(internalCalls, smartContract, networkData
         
         await decodeCallInput(element, networkData, web3, blockNumber, metrics, true);
 
-        if (!simulation) {
+        if (!simulation && !networkData.context) {
             const timeBeforeInternalEvents = Date.now();
             let eventInternal=await getEventsForCall(transactionHash,blockNumber,element,networkData,web3,true);
             addMetric(metrics, "time_getEventsInternal", Date.now() - timeBeforeInternalEvents);
             eventInternal.forEach((event)=>{
                 if (!seenEvent.has(event.eventSignature)) {
                     element.events.push(event)
-                    networkData.context?.assignedEvents?.push(event);
                     seenEvent.add(event.eventSignature)
                 }
             })
@@ -412,7 +409,7 @@ async function debugInternalTransaction(transactionHash, web3Endpoint, metrics) 
             method: "debug_traceTransaction",
             params: [
                 transactionHash,
-                { tracer: "callTracer" }
+                { tracer: "callTracer", tracerConfig: { withLog: true } }
             ],
             id: 1
         };
@@ -425,7 +422,7 @@ async function debugInternalTransaction(transactionHash, web3Endpoint, metrics) 
         addMetric(metrics, "time_debugInternalCallTracer", Date.now() - timeBeforeCallTracer);
         
         if (!response.data.result) throw new Error(response.data.error?.message || "Missing callTracer result");
-        return response.data.result.calls || [];
+        return response.data.result;
     } catch (err) {
         console.error("debugInternalTransaction error:", err.message);
         throw err;
@@ -442,14 +439,15 @@ async function debugInternalTransaction(transactionHash, web3Endpoint, metrics) 
 async function newDecodedInternalTransaction(transactionHash, smartContract, networkData, web3,blockNumber, metrics) {
     const timeNewDecodedStart = Date.now();
     //TODO: prendo tempo da qui 
-    const internalCalls = await debugInternalTransaction(transactionHash, networkData.web3Endpoint, metrics);
+    const trace = await debugInternalTransaction(transactionHash, networkData.web3Endpoint, metrics);
+    const internalCalls = trace.calls || [];
+    if (networkData.context) networkData.context.callTrace = trace;
     //fino a qui e questo è la debug 
     //Tempo intenral da qui 
 
     //per la decode degli input stampare il tempo della decode degli input per capire se è possibile omettere il valore
     if (!smartContract && internalCalls) {
         let seenEvent = new Set();
-        if (networkData.context) networkData.context.assignedEvents = [];
         const timeBeforeConnectDb = Date.now();
         await connectDB(networkData.networkName);
         addMetric(metrics, "time_connectDbInternal", Date.now() - timeBeforeConnectDb);

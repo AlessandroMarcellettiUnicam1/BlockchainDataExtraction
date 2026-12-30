@@ -59,7 +59,7 @@ async function processBatches({ params, legacy, networkData, db, report, wanted,
         // With filters, retrieve the original transaction even for hits so that sender,
         // gas, timestamp and function filtering still run before returning cached data.
         const missing = legacy ? [] : rows.filter((_, i) => filtered || !reuse(existing.get(hashes[i])));
-        const fresh = legacy ? rows : await fetchTransactions(missing, networkData, timestamps, metrics);
+        const fresh = legacy ? rows : await fetchTransactions(missing, networkData, timestamps, metrics, !!params.filters?.gasUsed);
         const byHash = new Map(fresh.map(tx => [tx.hash.toLowerCase(), tx]));
         if (!fixedCollection) {
             const groups = new Map();

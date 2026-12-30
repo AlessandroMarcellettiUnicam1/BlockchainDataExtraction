@@ -1,4 +1,5 @@
 const { createContext } = require("./transactionContext");
+const { createPartialCalls, tracerLogOwners } = require("./callEvents");
 const { needsTrace, collectionFor } = require("./coverage");
 const { prepareStack, stackWord, memorySlice, processFrames, regroupShatrace, createShatrace } = require("./storageFrames");
 const { connectDB } = require("../../config/db");
@@ -11,13 +12,13 @@ const { Web3 } = require('web3');
 const InputDataDecoder = require('ethereum-input-data-decoder');
 
 const { decodeInternalTransaction,newDecodedInternalTransaction } = require('../decodeInternalTransaction');
-const { getTransactionReceipt } = require('../Erigon/erigonApi');
+const { getTransactionReceipt, receiptGasUsed } = require('../Erigon/erigonApi');
 const { optimizedDecodeValues, resetStorageDecoder } = require('../optimizedDecodeValues');
 const { saveTransaction } = require("../../databaseStore");
 const traceDebug = require("../debugUtils/traceDebug");
 const {searchAbi} = require("../../query/query")
 const {saveAbi}=require("../../databaseStore")
-const {decodeTransactionInputs,getEvents,iterateInternalForEvent,decodeInputs,getEventFromErigon,getEventsFromInternal} = require('../decodingUtils/utils')
+const {decodeTransactionInputs,getEvents,decodeInputs,getEventFromErigon,getEventsFromInternal} = require('../decodingUtils/utils')
 
 
 const https = require('https');
@@ -216,13 +217,15 @@ async function createTransactionLog(
   } else if (tx.timestamp) {
     tx.timeStamp = Number(tx.timestamp);
   }
+  const receipt = await networkData.context.receipt();
   let transactionLog = {
     functionName: tx.inputDecoded ? tx.inputDecoded.method : tx.methodId,
     transactionHash: tx.hash,
     blockNumber: parseInt(tx.blockNumber),
     contractAddress: tx.to,
     sender: tx.from,
-    gasUsed: parseInt(tx.gasUsed),
+    gasUsed: receiptGasUsed(receipt, tx.hash, tx.blockHash),
+    status: receipt.status == null ? "Unknown" : Number(receipt.status) === 1 ? "Success" : "Reverted",
     timestamp: tx.timeStamp
       ? new Date(tx.timeStamp * 1000).toISOString()
       : new Date().toISOString(),
@@ -232,19 +235,6 @@ async function createTransactionLog(
     internalTxs: [],
     events: [],
   };
-  // Stato reale dalla ricevuta: un revert interno puo' essere catturato, quindi
-  // il trace da solo non basta per dire se la transazione e' fallita.
-  try {
-    const receipt = await networkData.context.receipt();
-    if (receipt && receipt.status != null) {
-      transactionLog.status = parseInt(receipt.status, 16) === 1 ? "Success" : "Reverted";
-    } else {
-      transactionLog.status = "Unknown";
-    }
-  } catch (err) {
-    transactionLog.status = "Unknown";
-    extractionOutcome.warnings.push(`receipt status: ${err.message}`);
-  }
   let storageVal = null;
   let debugResult = null;
   try {
@@ -349,6 +339,11 @@ async function createTransactionLog(
     console.log(
       `[${new Date().toISOString()}, DEBUG-5] Inizio recupero eventi (getEventForTransaction)...`,
     );
+    const trace = networkData.context.callTrace;
+    const owners = trace && storageVal ? tracerLogOwners(trace, receipt.logs) : storageVal?.owners;
+    if (transactionLog.internalTxs?.length && receipt.logs.length && !owners) {
+      extractionOutcome.warnings.push("Log della trace discordanti dalla receipt, eventi conservati sulla transazione");
+    }
     await getEventForTransaction(
       transactionLog,
       tx.hash,
@@ -356,8 +351,8 @@ async function createTransactionLog(
       contractAddress,
       web3,
       contractTree,
-      option,
       networkData,
+      owners,
     );
     console.log(
       `[${new Date().toISOString()}, DEBUG-6] Eventi recuperati (getEventForTransaction)...`,
@@ -414,75 +409,29 @@ async function createTransactionLog(
     transactionLog = null;
   }
 }
-/**
- * function to get the event emitted in t
- * @param {*} transactionLog : is the log tha we have to store in the db
- * @param {*} hash : has of the transaction
- * @param {*} blockNumber : block number to get the event emitted
- * @param {*} contractAddress : the address of the contract
- * @param {*} web3 : we3 instances 
- * @param {*} contractTree : object contract tree that contain the abi
- * @param {*} extractionType : the extraction type
- * @param {*} networkData : object representing the network data ( apiKey,endPoint, networkName,web3Endpoint)
- */
-async function getEventForTransaction(transactionLog, hash, blockNumber, contractAddress, web3, contractTree, option, networkData) {
-    const seen = new Set();
-    function include(events, atRoot = true) {
-        for (const event of events) {
-            if (seen.has(event.eventSignature)) continue;
-            if (atRoot) transactionLog.events.push(event);
-            seen.add(event.eventSignature);
-        }
-    }
-
-    if (contractTree?.contractAbi) {
-        include(await getEvents(hash, blockNumber, contractAddress, web3, contractTree.contractAbi, networkData));
-    }
-    if (option.default != 0) {
-        if (!transactionLog.internalTxs?.length) return;
-        const deduplicate = process.env.DUPLICATE_EVENTS === "false";
-        if (deduplicate) {
-            collectInternalEventSignatures(transactionLog.internalTxs, new Set(seen), seen);
-        }
-        // Keep the legacy traversal for callers without an extraction context.
-        const events = networkData.context?.assignedEvents ??
-            await iterateInternalForEvent(hash, blockNumber, transactionLog.internalTxs, option, networkData, web3);
-        include(events, !deduplicate);
-    }
-
-    // Reconcile missing logs in receipt order, including any ABI-less emitters.
+// Decode each emitter once and place each receipt entry on the frame that emitted it.
+// Repeated addresses, identical payloads and delegate calls can all have different owners.
+async function getEventForTransaction(transactionLog, hash, blockNumber, contractAddress, web3, contractTree, networkData, owners) {
     const logs = await getEventFromErigon(hash, networkData);
-    for (const log of logs) {
-        const index = web3.utils.hexToNumber(log.logIndex).toString();
-        if (seen.has(index)) continue;
+    const decoded = new Map();
+    const seen = new Set();
+    for (const [i, log] of logs.entries()) {
         const address = log.address.toLowerCase();
-        let events = await getEventsFromInternal(hash, blockNumber, address, networkData, web3);
-        if (!events.length && option.default == 0 && option.internalTransaction != 1) {
-            events = await getEventsFromInternal(hash, blockNumber, transactionLog.sender, networkData, web3);
+        if (!seen.has(address)) {
+            seen.add(address);
+            const events = address === contractAddress?.toLowerCase() && contractTree?.contractAbi
+                ? await getEvents(hash, blockNumber, contractAddress, web3, contractTree.contractAbi, networkData)
+                : await getEventsFromInternal(hash, blockNumber, address, networkData, web3);
+            for (const event of events) decoded.set(event.eventSignature, event);
         }
-        include(events);
-        if (!seen.has(index)) {
-            transactionLog.events.push({ eventName: "undefined", eventValues: log.topics, eventFrom: address });
-            seen.add(index);
-        }
+        const event = decoded.get(String(Number(log.logIndex))) ??
+            { eventName: "undefined", eventValues: log.topics, eventFrom: address };
+        const owner = owners?.[i];
+        if (owner) (owner.events ??= []).push(event);
+        if (!owner || process.env.DUPLICATE_EVENTS !== "false") transactionLog.events.push(event);
     }
 }
 
-function collectInternalEventSignatures(internals, publicEventSignatures, seenEvent) {
-    for (const internal of internals) {
-        if (internal.events) {
-            internal.events = internal.events.filter((event) => {
-                if (publicEventSignatures.has(event.eventSignature)) return false;
-                seenEvent.add(event.eventSignature);
-                return true;
-            });
-        }
-
-        if (internal.calls) {
-            collectInternalEventSignatures(internal.calls, publicEventSignatures, seenEvent);
-        }
-    }
-}
 function monitorStream(stream, parser) {
     // An empty structLogs array is valid for a transfer. A JSON-RPC error is not.
     parser.on("header", header => {
@@ -768,7 +717,8 @@ async function getTraceStorageInputStream(
   let bufferPC = -10;
   let sstoreBuffer = [];
   let sstoreOptimization = [];
-  let internalCalls = [];
+  const partial = createPartialCalls();
+  const { internalCalls } = partial;
   let keccakBeforeAdd = {};
   let finalShaTraces = [];
   let previousTrace = null;
@@ -795,6 +745,7 @@ async function getTraceStorageInputStream(
 
   function processTrace(trace, nextTrace) {
     prepareStack(trace, trace.pc === bufferPC + 1);
+    partial.observe(trace, nextTrace);
     const currentIndex = getOrCreateIndexForDepth(trace.depth);
 
     // fuori dalla catena if/else, che assorbirebbe un SSTORE subito dopo un KECCAK256.
@@ -859,34 +810,6 @@ async function getTraceStorageInputStream(
         mapForStorage[currentIndex].trackBuffer[lastIdx].indexSum =
           trace.stack[trace.stack.length - 2];
       }
-    } else if (
-      trace.op === "CALL" ||
-      trace.op === "DELEGATECALL" ||
-      trace.op === "STATICCALL" ||
-      trace.op === "CALLCODE"
-    ) {
-      const isCall = trace.op === "CALL" || trace.op === "CALLCODE";
-      const offsetBytes = trace.stack[trace.stack.length - (isCall ? 4 : 3)];
-      const lengthBytes = trace.stack[trace.stack.length - (isCall ? 5 : 4)];
-
-      let stringDepthConstruction = "";
-      for (let i = 0; i < trace.depth - 1; i++) {
-        stringDepthConstruction += "_1";
-      }
-
-      let call = {
-        callId: "0_1" + stringDepthConstruction,
-        callType: trace.op,
-        depth: trace.depth,
-        gas: web3.utils.hexToNumber("0x" + trace.stack[trace.stack.length - 1]),
-        to: "0x" + trace.stack[trace.stack.length - 2].slice(-40),
-        inputsCall: "",
-      };
-
-      getOrCreateIndexForDepth(trace.depth + 1);
-
-      call.inputsCall = memorySlice(trace.memory, offsetBytes, lengthBytes);
-      internalCalls.push(call);
     }
   }
 
@@ -969,6 +892,7 @@ async function getTraceStorageInputStream(
     return {
       decodedValues: internalStorage,
       internalTxs: internalTxs,
+      owners: partial.ownersFor((await networkData.context.receipt()).logs),
     };
   } catch (err) {
     console.error("Errore durante l'elaborazione dello stream:", err);
@@ -977,7 +901,6 @@ async function getTraceStorageInputStream(
     sstoreBuffer = null;
     sstoreOptimization = null;
     finalShaTraces = null;
-    internalCalls = null;
     mapForStorage = null;
   }
 }
@@ -1097,7 +1020,7 @@ async function executeJob(data, provider) {
     const { tx, mainContract, contractTree, contractAddress, smartContract, option, networkData,
         extractionType, addressRange, returnInMemory, saveOptions } = data;
     const context = createContext(tx.hash, timePerformance, searchAbi, provider,
-        () => getTransactionReceipt(tx.hash, networkData), tx.creationReceipt);
+        () => getTransactionReceipt(tx.hash, networkData), tx.receipt);
     context.network = networkData.networkName;
     context.block = Number(tx.blockNumber);
     context.timestamp = Number(tx.timeStamp ?? tx.timestamp);

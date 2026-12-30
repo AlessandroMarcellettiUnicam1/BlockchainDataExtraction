@@ -170,17 +170,18 @@ test("stops resolving an ABI chain when a proxy address repeats", async () => {
     assert.deepEqual(lookedUp, [proxy, intermediate]);
 });
 
-test("keeps public logs at transaction level and only duplicates them when enabled", async () => {
+test("keeps public logs at transaction level and only duplicates internal logs when enabled", async () => {
     const workerPath = path.join(__dirname, "../services/ExtractionModule/workerWithOption.js");
     const loadWorker = compileFunction(`${readFileSync(workerPath, "utf8")}\nreturn getEventForTransaction;`,
         ["require", "module", "process"], { filename: workerPath });
     const internalEvent = { ...expectedApproval, eventFrom: implementation, eventSignature: "26" };
-    const { getEvents, getEventFromErigon } = createDecoder({
+    const { getEvents, getEventFromErigon, getEventsFromInternal } = createDecoder({
         cache: { [proxy]: { abi: wrapperAbi, proxy: "1", proxyImplementation: historicalImplementation },
+            [implementation]: { abi: [approval], proxy: "0" },
             [historicalImplementation]: { abi: [approval], proxy: "0" } },
         logs: [approvalLog, { ...approvalLog, address: implementation, logIndex: "0x1a" }]
     });
-    const decoder = { getEvents, getEventFromErigon, iterateInternalForEvent: async () => [expectedApproval, internalEvent] };
+    const decoder = { getEvents, getEventFromErigon, getEventsFromInternal };
     const dependencies = { dotenv: { config() {} }, "../decodingUtils/utils": decoder };
 
     for (const duplicateEvents of [false, true]) {
@@ -188,12 +189,12 @@ test("keeps public logs at transaction level and only duplicates them when enabl
             env: { DUPLICATE_EVENTS: String(duplicateEvents) },
             on() {}
         });
-        const nestedCall = { events: [expectedApproval, internalEvent] };
+        const nestedCall = { events: [] };
         const tx = { transactionHash, events: [], internalTxs: [{ calls: [nestedCall] }] };
         await getEventForTransaction(tx, transactionHash, blockNumber, proxy, web3,
-            { contractAbi: wrapperAbi }, { default: 1, internalTransaction: 1 }, network);
+            { contractAbi: wrapperAbi }, network, [undefined, nestedCall]);
 
         assert.deepEqual(tx.events, duplicateEvents ? [expectedApproval, internalEvent] : [expectedApproval]);
-        assert.deepEqual(nestedCall.events, duplicateEvents ? [expectedApproval, internalEvent] : [internalEvent]);
+        assert.deepEqual(nestedCall.events, [internalEvent]);
     }
 });
